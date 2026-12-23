@@ -1,0 +1,4 @@
+.env
+# Host folders that earlier versions mounted. Volumes replaced them, but their content may still be here.
+claude-config*/
+workspace/

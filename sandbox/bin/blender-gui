@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# Blender's GUI on a virtual display, for screenshots and xdotool.
+#
+#   blender-gui up [blender args]   start the display, window manager and Blender
+#   blender-gui shot FILE.png       screenshot of the whole display
+#   blender-gui run COMMAND...      run a command on that display, e.g. xdotool key a
+#   blender-gui status | down
+#
+# BLENDER_DISPLAY  auto      xwayland if a render node is usable, else xvfb (default)
+#                  xvfb      always software OpenGL, even with a GPU present
+#                  xwayland  headless Sway + rootful Xwayland, which can use the GPU
+# GUI_SIZE         default 1920x1080
+set -euo pipefail
+export DISPLAY="${GUI_DISPLAY:-:99}"
+SIZE="${GUI_SIZE:-1920x1080}"
+RUN="${XDG_RUNTIME_DIR:-/tmp/runtime-$(id -u)}"
+export XDG_RUNTIME_DIR="$RUN"
+STATE="$RUN/blender-gui"
+XNUM="${DISPLAY#:}"
+mkdir -p "$STATE"
+chmod 700 "$RUN"
+
+die() { echo "blender-gui: $*" >&2; exit 1; }
+alive() { [ -s "$STATE/$1.pid" ] && kill -0 "$(cat "$STATE/$1.pid")" 2>/dev/null; }
+start() { # name command...
+  local name="$1"
+  shift
+  setsid "$@" >"$STATE/$name.log" 2>&1 </dev/null &
+  echo $! >"$STATE/$name.pid"
+}
+wait_for() { # seconds description command...
+  local end=$((SECONDS + $1)) what="$2"
+  shift 2
+  until "$@" >/dev/null 2>&1; do
+    [ "$SECONDS" -lt "$end" ] || die "timed out waiting for $what (logs in $STATE)"
+    sleep 0.2
+  done
+}
+drawn() { [ "$(import -window root -format %k info:)" -gt 50 ]; } # an empty window has a few colors
+render_node() {
+  local n
+  for n in /dev/dri/renderD*; do
+    if [ -r "$n" ] && [ -w "$n" ]; then echo "$n"; return; fi
+  done
+}
+
+up() {
+  if alive blender; then die "already running"; fi
+  local mode="${BLENDER_DISPLAY:-auto}" node
+  node="$(render_node)"
+  if [ "$mode" = auto ]; then
+    if [ -n "$node" ]; then mode=xwayland; else mode=xvfb; fi
+  fi
+  # Clear a lock left behind by a killed X server of ours.
+  if ! alive x; then rm -f "/tmp/.X11-unix/X${XNUM:?}" "/tmp/.X${XNUM:?}-lock"; fi
+  case "$mode" in
+    xvfb) start x Xvfb "$DISPLAY" -screen 0 "${SIZE}x24" -nolisten tcp ;;
+    xwayland)
+      printf 'output HEADLESS-1 resolution %s\ndefault_border none\nxwayland disable\nexec echo "$WAYLAND_DISPLAY" >%s\n' \
+        "$SIZE" "$STATE/wayland-display" >"$STATE/sway.conf"
+      : >"$STATE/wayland-display"
+      export WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1
+      if [ -n "$node" ]; then export WLR_RENDER_DRM_DEVICE="$node"; else export WLR_RENDERER=pixman; fi
+      start sway sway --unsupported-gpu --config "$STATE/sway.conf"
+      wait_for 15 Sway test -s "$STATE/wayland-display"
+      WAYLAND_DISPLAY="$(cat "$STATE/wayland-display")" start x Xwayland "$DISPLAY" -geometry "$SIZE" -fullscreen -noreset
+      ;;
+    *) die "unknown BLENDER_DISPLAY=$mode" ;;
+  esac
+  wait_for 15 "the X server" xdpyinfo
+  start openbox openbox --config-file /etc/agent-sandbox/openbox-rc.xml
+  wait_for 10 Openbox wmctrl -m
+  start blender blender "$@"
+  wait_for 90 "the Blender window" xdotool search --name Blender
+  wait_for 60 "Blender to draw its interface" drawn
+  status
+}
+status() {
+  local p
+  for p in sway x openbox blender; do
+    [ -s "$STATE/$p.pid" ] || continue
+    if alive "$p"; then echo "$p: running"; else echo "$p: DEAD (see $STATE/$p.log)"; fi
+  done
+  if alive x; then
+    xdpyinfo | awk -v d="$DISPLAY" '/dimensions:/ {print "display: " d " " $2}'
+    glxinfo -B 2>/dev/null | sed -n 's/^OpenGL renderer string/OpenGL renderer/p'
+  fi
+}
+down() {
+  local p
+  for p in blender openbox x sway; do
+    if alive "$p"; then kill "$(cat "$STATE/$p.pid")" 2>/dev/null || true; fi
+  done
+  for p in blender openbox x sway; do
+    for _ in $(seq 25); do
+      alive "$p" || break
+      sleep 0.2
+    done
+    if alive "$p"; then kill -9 "$(cat "$STATE/$p.pid")" 2>/dev/null || true; fi
+    : >"$STATE/$p.pid"
+  done
+  echo "blender-gui: down"
+}
+
+case "${1:-}" in
+  up) shift; up "$@" ;;
+  shot) [ -n "${2:-}" ] || die "usage: blender-gui shot FILE.png"; import -window root "$2"; echo "$2" ;;
+  run) shift; [ $# -gt 0 ] || die "usage: blender-gui run COMMAND..."; exec "$@" ;;
+  status) status ;;
+  down) down ;;
+  *) sed -n '2,14s/^# \{0,1\}//p' "$0"; exit 2 ;;
+esac

@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Runs Blender on the backend in $BLENDER_GPU_BACKEND (opengl or vulkan) unless the
+# command line names one. A saved preference would not be enough: --factory-startup
+# ignores preferences and Blender 5.3 defaults to Vulkan on Linux.
+for arg in "$@"; do
+  case "$arg" in
+    --) break ;;
+    --gpu-backend) exec /opt/blender/blender "$@" ;;
+  esac
+done
+exec /opt/blender/blender --gpu-backend "${BLENDER_GPU_BACKEND:-opengl}" "$@"

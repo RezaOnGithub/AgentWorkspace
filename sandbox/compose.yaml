@@ -1,0 +1,124 @@
+# For the GPU images, run ./scripts/detect-gpu.sh first: it writes .env (render node, group).
+#
+#   docker compose build cpu        docker compose run --rm cpu
+#   docker compose build intel      docker compose run --rm intel gpu-doctor
+#   docker compose build nvidia     docker compose run --rm nvidia gpu-doctor
+#
+# claude-dev, claude-cpu, claude-intel and claude-nvidia boot into Claude Code Remote Control.
+# Sign in once with `docker compose run --rm claude-cpu`, then `docker compose up -d claude-cpu`.
+
+# No host folder is mounted, on purpose: everything writable is a volume. README.md, "Files in and
+# out", has the ways to move files. ../tests/sync.sh fails if a host path appears under "volumes".
+
+name: agent-sandbox
+
+x-sandbox: &sandbox
+  init: true
+  stdin_open: true
+  tty: true
+  working_dir: /workspace
+  volumes:
+    - workspace:/workspace
+    - home:/home/agent
+  # The agent runs as a normal user with no way to become root.
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  pids_limit: 4096
+  mem_limit: ${SANDBOX_MEM:-16g}
+  shm_size: 2g
+  # Set SANDBOX_NETWORK=none in .env for no network at all.
+  network_mode: ${SANDBOX_NETWORK:-bridge}
+
+x-claude: &claude
+  <<: *sandbox
+  volumes:
+    - workspace:/workspace
+    - home:/home/agent
+    - claude:/home/agent/.claude # sign-in and settings
+  environment:
+    CLAUDE_SPAWN: ${CLAUDE_SPAWN:-same-dir}
+    CLAUDE_PERMISSION_MODE: ${CLAUDE_PERMISSION_MODE:-}
+  # The server exits after about 10 minutes offline, and restores its sessions when restarted.
+  restart: unless-stopped
+
+x-build-args: &build-args
+  AGENT_UID: ${AGENT_UID:-1000}
+  AGENT_GID: ${AGENT_GID:-1000}
+  AGENT_NPM_PACKAGES: ${AGENT_NPM_PACKAGES:-}
+  CLAUDE_CODE_CHANNEL: ${CLAUDE_CODE_CHANNEL:-latest}
+  CLAUDE_CODE_REFRESH: ${CLAUDE_CODE_REFRESH:-}
+
+# The repository around this folder: the list of packages, and the Claude Code configuration.
+x-build: &build
+  context: .
+  additional_contexts:
+    agent-workspace: ..
+
+services:
+  dev:
+    <<: *sandbox
+    image: agent-sandbox:dev
+    build: { <<: *build, target: dev, args: *build-args }
+
+  cpu:
+    <<: *sandbox
+    image: agent-sandbox:cpu
+    build: { <<: *build, target: cpu, args: *build-args }
+
+  intel:
+    <<: *sandbox
+    image: agent-sandbox:intel
+    build: { <<: *build, target: intel, args: *build-args }
+    # Only the render node: no card*, so no access to displays or modesetting.
+    devices:
+      - ${INTEL_RENDER_NODE:-/dev/dri/renderD128}
+    group_add:
+      - "${RENDER_GID:-992}"
+
+  nvidia:
+    <<: *sandbox
+    image: agent-sandbox:nvidia
+    build: { <<: *build, target: nvidia, args: *build-args }
+    # CDI device. Needs Docker 28.3+ and NVIDIA Container Toolkit 1.18+ (which keeps
+    # the CDI spec current). Several cards: nvidia.com/gpu=0, =1, ...
+    devices:
+      - ${NVIDIA_CDI_DEVICE:-nvidia.com/gpu=all}
+
+  # The hostname becomes the prefix of the session names you see at claude.ai/code.
+  claude-dev:
+    <<: *claude
+    hostname: claude-dev
+    image: agent-sandbox:claude-dev
+    build: { <<: *build, target: claude, args: { <<: *build-args, SANDBOX_BASE: dev } }
+
+  claude-cpu:
+    <<: *claude
+    hostname: claude-cpu
+    image: agent-sandbox:claude-cpu
+    build: { <<: *build, target: claude, args: { <<: *build-args, SANDBOX_BASE: cpu } }
+
+  claude-intel:
+    <<: *claude
+    hostname: claude-intel
+    image: agent-sandbox:claude-intel
+    build: { <<: *build, target: claude, args: { <<: *build-args, SANDBOX_BASE: intel } }
+    devices:
+      - ${INTEL_RENDER_NODE:-/dev/dri/renderD128}
+    group_add:
+      - "${RENDER_GID:-992}"
+
+  claude-nvidia:
+    <<: *claude
+    hostname: claude-nvidia
+    image: agent-sandbox:claude-nvidia
+    build: { <<: *build, target: claude, args: { <<: *build-args, SANDBOX_BASE: nvidia } }
+    devices:
+      - ${NVIDIA_CDI_DEVICE:-nvidia.com/gpu=all}
+
+# WORKSPACE and CLAUDE_CONFIG choose other volumes by name. Docker refuses a path here.
+volumes:
+  home:
+  workspace:
+    name: ${WORKSPACE:-${COMPOSE_PROJECT_NAME}_workspace}
+  claude:
+    name: ${CLAUDE_CONFIG:-${COMPOSE_PROJECT_NAME}_claude}

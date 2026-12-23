@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Entry point of the claude-* images: put the configuration baked into the image where Claude Code
+# reads it, then run the command. This cannot happen at build time only: ~/.claude and the home
+# directory are volumes, and a volume that already has content hides what the image has there.
+#
+# Copies once per version of the configuration, so changes made in the container last until the
+# image brings a new version. Never touches a ~/.claude it did not set up.
+set -euo pipefail
+src=/usr/local/share/agent-config
+mark="$HOME/.claude/.agent-config-version"
+
+if [ ! -e "$mark" ] && { [ -e "$HOME/.claude/settings.json" ] || [ -L "$HOME/.claude/settings.json" ]; }; then
+  echo "claude-config: ~/.claude has a settings.json that is not from this image; leaving it alone" >&2
+elif ! cmp -s "$src/version" "$mark"; then
+  : >"$mark" # ours from here on, even if the copy is interrupted: the next start repeats it
+  cp -rT --remove-destination "$src/home" "$HOME"
+  cp "$src/version" "$mark"
+  echo "claude-config: installed the image's configuration in ~/.claude" >&2
+fi
+exec "$@"

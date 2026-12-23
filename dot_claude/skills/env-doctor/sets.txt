@@ -1,0 +1,256 @@
+# What each kind of work needs. env-doctor checks against this file; sandbox/Dockerfile and
+# cloud/setup.sh install from it. Add a tool here and all three know it.
+#
+# probe                   Debian, Ubuntu       Fedora
+#
+# Probes, with | between alternatives:
+#   name       a command on PATH           run:name   a command whose --version succeeds
+#   h:x.h      a C header                  so:x.so.1  a shared library
+#   tex:x.sty  a file TeX can find         py:mod     a module of the system's Python
+#   file:/p*   a path, wildcards allowed   browser    a Chromium for screenshots
+# Packages: several with commas; "-" means none, and the rest of the line says how to get it.
+
+[base]
+7z|7zz                    7zip                 7zip
+bc                        bc                   bc
+bzip2                     bzip2                bzip2
+curl                      curl                 curl
+dc                        dc                   bc
+dig                       bind9-dnsutils       bind-utils
+faketime                  faketime             libfaketime
+fd|fdfind                 fd-find              fd-find
+file                      file                 file
+fuser                     psmisc               psmisc
+gh                        gh                   gh
+git                       git                  git
+git-lfs                   git-lfs              git-lfs
+gpg                       gnupg                gnupg2
+ip                        iproute2             iproute
+jq                        jq                   jq
+just                      just                 just
+less                      less                 less
+lsof                      lsof                 lsof
+nc                        netcat-openbsd       netcat
+openssl                   openssl              openssl
+patch                     patch                patch
+ping                      iputils-ping         iputils
+ps                        procps               procps-ng
+rg                        ripgrep              ripgrep
+rsync                     rsync                rsync
+shellcheck                shellcheck           ShellCheck
+socat                     socat                socat
+sqlite3                   sqlite3              sqlite
+ssh                       openssh-client       openssh-clients
+strace                    strace               strace
+tmux                      tmux                 tmux
+tree                      tree                 tree
+unzip                     unzip                unzip
+uv                        -                    -    https://docs.astral.sh/uv/getting-started/installation/
+wget                      wget                 wget2-wget
+xxd                       xxd                  vim-common
+xz                        xz-utils             xz
+yq                        yq                   yq
+zip                       zip                  zip
+zstd                      zstd                 zstd
+
+# Comforts for whoever works in the terminal. No project is checked for them.
+[extras]
+bat|batcat                bat                  bat
+delta                     git-delta            git-delta
+emacs                     emacs-nox            emacs-nw
+fish                      fish                 fish
+fzf                       fzf                  fzf
+htop                      htop                 htop
+hyperfine                 hyperfine            hyperfine
+kak                       kakoune              kakoune
+man                       man-db               man-db
+mc                        mc                   mc
+nano                      nano                 nano
+rclone                    rclone               rclone
+shfmt                     shfmt                shfmt
+vim                       vim                  vim-enhanced
+
+[cpp]
+autoconf                  autoconf             autoconf
+automake                  automake             automake
+bear                      bear                 bear
+bison                     bison                bison
+ccache                    ccache               ccache
+clang++                   clang                clang
+clang-format              clang-format         clang-tools-extra
+clang-tidy                clang-tidy           clang-tools-extra
+clangd                    clangd               clang-tools-extra
+cmake                     cmake                cmake
+cppcheck                  cppcheck             cppcheck
+flex                      flex                 flex
+g++                       build-essential      gcc-c++
+gcovr                     gcovr                gcovr
+gdb                       gdb                  gdb
+gfortran                  gfortran             gcc-gfortran
+include-what-you-use      iwyu                 iwyu
+lcov                      lcov                 lcov
+ld.lld                    lld                  lld
+libtoolize                libtool              libtool
+lldb                      lldb                 lldb
+llvm-config|llvm-config-64 llvm                llvm-devel
+ltrace                    ltrace               ltrace
+m4                        m4                   m4
+make                      build-essential      make
+meson                     meson                meson
+mold                      mold                 mold
+nasm                      nasm                 nasm
+ninja                     ninja-build          ninja-build
+patchelf                  patchelf             patchelf
+pkg-config                pkgconf              pkgconf-pkg-config
+scan-build                clang-tools          clang-analyzer
+sccache                   sccache              sccache
+valgrind                  valgrind             valgrind
+file:/usr/lib/llvm-*/include/c++/v1/vector|/usr/include/c++/v1/vector libc++-dev,libc++abi-dev libcxx-devel,libcxxabi-devel
+file:/usr/lib/llvm-*/lib/libclang.so|/usr/lib64/libclang.so libclang-dev clang-devel
+file:/usr/lib/llvm-*/lib/clang/*/lib/*/libclang_rt.asan*|/usr/lib*/clang/*/lib/*/libclang_rt.asan* libclang-rt-dev compiler-rt
+
+# Headers that native Python, Node and Rust packages often want.
+[headers]
+h:bzlib.h                 libbz2-dev           bzip2-devel
+h:curl/curl.h             libcurl4-openssl-dev libcurl-devel
+h:ffi.h                   libffi-dev           libffi-devel
+h:libxml2/libxml/parser.h libxml2-dev          libxml2-devel
+h:lzma.h                  liblzma-dev          xz-devel
+h:openssl/ssl.h           libssl-dev           openssl-devel
+h:python3*/Python.h       python3-dev          python3-devel
+h:readline/readline.h     libreadline-dev      readline-devel
+h:sqlite3.h               libsqlite3-dev       sqlite-devel
+h:uuid/uuid.h             uuid-dev             libuuid-devel
+h:yaml.h                  libyaml-dev          libyaml-devel
+h:zlib.h                  zlib1g-dev           zlib-ng-compat-devel
+pkg-config                pkgconf              pkgconf-pkg-config
+
+[python]
+py:ensurepip              python3-venv         python3
+python3                   python3              python3
+uv                        -                    -    https://docs.astral.sh/uv/getting-started/installation/
+
+[node]
+node                      nodejs               nodejs
+npm                       npm                  nodejs-npm
+
+[rust]
+cargo                     -                    -    https://rustup.rs
+run:cargo-clippy          -                    -    rustup component add clippy
+run:rust-analyzer         -                    -    rustup component add rust-analyzer
+run:rustfmt               -                    -    rustup component add rustfmt
+
+[go]
+go                        -                    -    https://go.dev/dl/
+golangci-lint             -                    -    https://golangci-lint.run/docs/welcome/install/
+gopls                     -                    -    go install golang.org/x/tools/gopls@latest
+
+[java]
+javac                     openjdk-21-jdk-headless java-latest-openjdk-devel
+
+[docs]
+dot                       graphviz             graphviz
+ffmpeg                    ffmpeg               ffmpeg-free
+magick|convert            imagemagick          ImageMagick
+pandoc                    pandoc               pandoc-cli
+typst                     -                    -    https://github.com/typst/typst/releases
+
+# Not texlive-full: most of its size is documentation and fonts for other scripts.
+[tex]
+latexmk                   latexmk              latexmk
+tex:IEEEtran.cls          texlive-publishers   texlive-collection-publishers
+tex:enumitem.sty          texlive-latex-extra  texlive-collection-latexextra
+tex:microtype.sty         texlive-latex-recommended texlive-collection-latexrecommended
+tex:sfrm1000.pfb          cm-super             texlive-cm-super
+tex:siunitx.sty           texlive-science      texlive-collection-mathscience
+tex:tikz.sty              texlive-pictures     texlive-collection-pictures
+tex:utmr8a.pfb            texlive-fonts-recommended texlive-collection-fontsrecommended
+
+# A virtual display for native programs: the headless-gui and blender-sandbox skills.
+[gui]
+Xvfb                      xvfb                 xorg-x11-server-Xvfb
+magick|convert            imagemagick          ImageMagick
+openbox                   openbox              openbox
+so:libxcb-cursor.so.0     libxcb-cursor0       xcb-util-cursor
+wmctrl                    wmctrl               wmctrl
+xauth                     xauth                xorg-x11-xauth
+xdotool                   xdotool              xdotool
+xdpyinfo                  x11-utils            xdpyinfo
+xmessage                  x11-utils            xmessage
+xprop                     x11-utils            xprop
+xrandr                    x11-xserver-utils    xrandr
+xwininfo                  x11-utils            xwininfo
+file:/usr/share/fonts/*/dejavu/DejaVuSans.ttf|/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf fonts-dejavu-core dejavu-sans-fonts
+
+# Libraries the build from blender.org expects from the system, and Mesa.
+[blender]
+blender                   -                    -    https://www.blender.org/download/ (the blender-sandbox skill says more)
+file:/usr/lib/*/libgallium-*.so|/usr/lib64/libgallium-*.so libgl1-mesa-dri mesa-dri-drivers
+file:/usr/share/vulkan/icd.d/lvp_icd*.json mesa-vulkan-drivers mesa-vulkan-drivers
+glxinfo                   mesa-utils           glx-utils
+so:libEGL.so.1            libegl1              libglvnd-egl
+so:libEGL_mesa.so.0       libegl-mesa0         mesa-libEGL
+so:libGL.so.1             libgl1               libglvnd-glx
+so:libGLX_mesa.so.0       libglx-mesa0         mesa-libGL
+so:libICE.so.6            libice6              libICE
+so:libOpenGL.so.0         libopengl0           libglvnd-opengl
+so:libSM.so.6             libsm6               libSM
+so:libX11-xcb.so.1        libx11-xcb1          libX11-xcb
+so:libXext.so.6           libxext6             libXext
+so:libXfixes.so.3         libxfixes3           libXfixes
+so:libXi.so.6             libxi6               libXi
+so:libXrender.so.1        libxrender1          libXrender
+so:libXxf86vm.so.1        libxxf86vm1          libXxf86vm
+so:libgbm.so.1            libgbm1              mesa-libgbm
+so:libvulkan.so.1         libvulkan1           vulkan-loader
+so:libwayland-client.so.0 libwayland-client0   libwayland-client
+so:libwayland-cursor.so.0 libwayland-cursor0   libwayland-cursor
+so:libwayland-egl.so.1    libwayland-egl1      libwayland-egl
+so:libxkbcommon-x11.so.0  libxkbcommon-x11-0   libxkbcommon-x11
+so:libxkbcommon.so.0      libxkbcommon0        libxkbcommon
+vulkaninfo                vulkan-tools         vulkan-tools
+
+# To build programs that draw: Vulkan, OpenGL, X11 (raylib and the like).
+[graphics]
+file:/usr/share/vulkan/explicit_layer.d/VkLayer_khronos_validation.json vulkan-validationlayers vulkan-validation-layers
+glslangValidator          glslang-tools        glslang
+glslc                     glslc                glslc
+h:GL/gl.h                 libgl-dev            libglvnd-devel
+h:X11/Xcursor/Xcursor.h   libxcursor-dev       libXcursor-devel
+h:X11/Xlib.h              libx11-dev           libX11-devel
+h:X11/extensions/XInput2.h libxi-dev           libXi-devel
+h:X11/extensions/Xinerama.h libxinerama-dev    libXinerama-devel
+h:X11/extensions/Xrandr.h libxrandr-dev        libXrandr-devel
+h:vulkan/vulkan.h         libvulkan-dev        vulkan-headers,vulkan-loader-devel
+spirv-as                  spirv-tools          spirv-tools
+spirv-cross               spirv-cross          -    not in Fedora: https://github.com/KhronosGroup/SPIRV-Cross
+
+# A headless browser: the playwright-screenshot skill.
+[web]
+browser                   -                    -    uvx playwright@1.64.1 install chromium-headless-shell
+so:libXcomposite.so.1     libxcomposite1       libXcomposite
+so:libXdamage.so.1        libxdamage1          libXdamage
+so:libXi.so.6             libxi6               libXi
+so:libXrandr.so.2         libxrandr2           libXrandr
+so:libasound.so.2         libasound2t64        alsa-lib
+so:libatk-1.0.so.0        libatk1.0-0t64       atk
+so:libatk-bridge-2.0.so.0 libatk-bridge2.0-0t64 at-spi2-atk
+so:libatspi.so.0          libatspi2.0-0t64     at-spi2-core
+so:libdbus-1.so.3         libdbus-1-3          dbus-libs
+so:libgbm.so.1            libgbm1              mesa-libgbm
+so:libglib-2.0.so.0       libglib2.0-0t64      glib2
+so:libnspr4.so            libnspr4             nspr
+so:libnss3.so             libnss3              nss
+so:libxkbcommon.so.0      libxkbcommon0        libxkbcommon
+
+# Not for the images or the cloud: these need the host.
+[containers]
+podman|docker             podman               podman
+
+[host]
+incus                     incus                incus
+nft                       nftables             nftables
+qemu-img                  qemu-utils           qemu-img
+qemu-system-x86_64        qemu-system-x86      qemu-system-x86-core
+systemd-nspawn            systemd-container    systemd-container
+wg                        wireguard-tools      wireguard-tools

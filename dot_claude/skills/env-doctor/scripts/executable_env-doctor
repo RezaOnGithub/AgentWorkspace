@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+# Are the tools and libraries here that the work needs? Installs nothing: prints what to run.
+#
+#   env-doctor [-C DIR]           the sets the files in DIR (default: here) call for, plus "base"
+#   env-doctor SET...             these sets; "all" for every set
+#   env-doctor --packages SET...  their package names for this distribution, for install scripts
+#   env-doctor --sets             the names of the sets
+#
+# The list is sets.txt in the env-doctor skill. Debian, Ubuntu and Fedora have package names in it;
+# elsewhere it still finds what is missing. Exits 1 if something is missing, 2 on wrong usage.
+set -uo pipefail
+LIST="$(dirname "$(dirname "$(readlink -f "$0")")")/sets.txt"
+die() { echo "env-doctor: $*" >&2; exit 2; }
+[ -r "$LIST" ] || die "cannot read $LIST"
+PATH=$PATH:/usr/sbin:/sbin # a user's PATH often lacks them
+
+family=other
+if [ -r /etc/os-release ]; then
+  case " $(. /etc/os-release && echo "${ID:-} ${ID_LIKE:-}") " in
+    *" debian "* | *" ubuntu "*) family=deb ;;
+    *" fedora "*) family=rpm ;;
+  esac
+fi
+
+all_sets() { sed -n 's/^\[\(.*\)\]$/\1/p' "$LIST"; }
+rows() { # SET: its lines as probe, package, hint
+  local probe deb rpm hint
+  sed -n "/^\[$1\]\$/,/^\[/{/^\[/d;/^#/d;/^\$/d;p}" "$LIST" | while read -r probe deb rpm hint; do
+    if [ $family = rpm ]; then deb=$rpm; fi
+    echo "$probe $deb $hint"
+  done
+}
+
+found() { # one probe without alternatives
+  local x=${1#*:}
+  case $1 in
+    h:*) compgen -G "/usr/include/$x" >/dev/null || compgen -G "/usr/include/*-linux-gnu/$x" >/dev/null ;;
+    so:*) grep -qF " ${x} " <<<" $LIBS " ;;
+    tex:*) command -v kpsewhich >/dev/null && [ -n "$(kpsewhich "$x")" ] ;;
+    py:*) /usr/bin/python3 -I -c "import $x" 2>/dev/null ;;
+    run:*) "$x" --version >/dev/null 2>&1 ;;
+    file:*) compgen -G "$x" >/dev/null ;;
+    browser) [ -x "${CHROME_PATH:-}" ] || command -v google-chrome chromium >/dev/null ||
+      compgen -G "${PLAYWRIGHT_BROWSERS_PATH:-$HOME/.local/share/ms-playwright}/chromium*" >/dev/null ;;
+    *) command -v "$1" >/dev/null ;;
+  esac
+}
+probe() { # alternatives share the prefix of the first one that has a prefix
+  local alternatives a prefix=""
+  IFS='|' read -ra alternatives <<<"$1"
+  for a in "${alternatives[@]}"; do
+    case $a in *:*) prefix=${a%%:*}: ;; *) a=$prefix$a ;; esac
+    found "$a" && return
+  done
+  return 1
+}
+
+sets_for() { # DIR: the sets its files call for
+  local files dir=$1
+  files=$(git -C "$dir" ls-files -co --exclude-standard 2>/dev/null) ||
+    files=$(cd "$dir" && find . -maxdepth 5 \( -name node_modules -o -name '.?*' -o -name target \) -prune -o -type f -print)
+  has() { grep -qE "(^|/)($1)\$" <<<"$files"; }
+  mentions() { # file name, pattern
+    grep -E "(^|/)$1\$" <<<"$files" | head -n 200 | (cd "$dir" && xargs -r -d '\n' grep -qsE "$2")
+  }
+  echo base
+  if has 'CMakeLists\.txt|meson\.build|configure\.ac|.*\.(c|cc|cpp|cxx)'; then echo cpp; fi
+  if has 'pyproject\.toml|requirements.*\.txt|.*\.py'; then echo python; fi
+  if has 'package\.json'; then echo node; fi
+  if has 'Cargo\.toml'; then echo rust; fi
+  if has 'go\.mod'; then echo go; fi
+  if has 'pom\.xml|build\.gradle(\.kts)?'; then echo java; fi
+  if has '.*\.tex'; then echo tex; fi
+  if has '.*\.typ'; then echo docs; fi
+  if has 'blender_manifest\.toml'; then echo blender; echo gui; fi
+  if has '(Dockerfile|Containerfile)(\..*)?|compose\.ya?ml'; then echo containers; fi
+  if mentions 'Cargo\.toml|CMakeLists\.txt|meson\.build' 'raylib|vulkan|\bash\b|x11|glfw|winit'; then echo graphics; fi
+  if mentions 'Cargo\.lock' '"(openssl|curl|bzip2|lzma|libxml|libffi|uuid)-sys"'; then echo headers; fi
+  if mentions 'package\.json|pyproject\.toml' 'playwright|puppeteer'; then echo web; fi
+}
+tex_check() { # DIR: every class and package its documents load, not only the ones in the list
+  local dir=$1 name
+  command -v kpsewhich >/dev/null || return 0
+  (cd "$dir" && { git ls-files -co --exclude-standard 2>/dev/null || find . -maxdepth 5 -type f; } |
+    grep -E '\.(tex|sty|cls)$' | xargs -r -d '\n' sed -nE \
+    's/^[^%]*\\(documentclass|LoadClass)(\[[^]]*\])?\{([^}]+)\}.*/\3.cls/p; s/^[^%]*\\(usepackage|RequirePackage)(\[[^]]*\])?\{([^}]+)\}.*/\3,/p') |
+    awk -F, '/\.cls$/ {print; next} {for (i = 1; i <= NF; i++) {gsub(/[ \t]/, "", $i); if ($i != "") print $i ".sty"}}' |
+    grep -E '^[A-Za-z0-9_.-]+$' | sort -u | while read -r name; do
+    [ -n "$(kpsewhich "$name")" ] || [ -n "$(find "$dir" -name "$name" -print -quit)" ] || echo "$name"
+  done
+}
+
+dir="" sets=()
+case "${1:-}" in
+  -h | --help) sed -n '2,12s/^# \{0,1\}//p' "$0"; exit ;;
+  --sets) all_sets; exit ;;
+  --packages)
+    shift
+    [ $# -gt 0 ] || die "--packages needs the names of sets"
+    [ $family != other ] || die "no package names for this distribution"
+    for s in "$@"; do
+      all_sets | grep -qxF -- "$s" || die "no set called '$s'"
+      rows "$s"
+    done | awk '$2 != "-" {print $2}' | tr , '\n' | sort -u
+    exit
+    ;;
+  "" | -C)
+    dir=${2:-.}
+    if [ $# -eq 1 ] || [ $# -gt 2 ] || [ ! -d "$dir" ]; then die "usage: env-doctor [-C DIR]"; fi
+    mapfile -t sets < <(sets_for "$dir" | sort -u)
+    ;;
+  all) mapfile -t sets < <(all_sets) ;;
+  -*) die "unknown option $1; see --help" ;;
+  *) sets=("$@") ;;
+esac
+
+LIBS=" $( ldconfig -p 2>/dev/null | awk '/=>/ {print $1}' | tr '\n' ' ')"
+status=0 packages=() hints=()
+for s in "${sets[@]}"; do
+  all_sets | grep -qxF -- "$s" || die "no set called '$s'; there are: $(all_sets | tr '\n' ' ')"
+  total=0 missing=()
+  while read -r what package hint; do
+    total=$((total + 1))
+    probe "$what" && continue
+    missing+=("${what#file:}")
+    if [ "$package" = - ]; then hints+=("$what: $hint"); else packages+=("${package//,/ }"); fi
+  done < <(rows "$s")
+  if [ ${#missing[@]} -eq 0 ]; then printf '%-11s ok, %d checked\n' "$s" "$total"; else
+    status=1
+    printf '%-11s MISSING %d of %d: %s\n' "$s" ${#missing[@]} "$total" "${missing[*]}"
+  fi
+done
+if [ -n "$dir" ] && [[ " ${sets[*]} " == *" tex "* ]]; then
+  absent=$(tex_check "$dir" | tr '\n' ' ')
+  if [ -n "$absent" ]; then
+    status=1
+    echo "documents   MISSING, used by the .tex files here: $absent"
+    hints+=("the documents' packages, unless the command above brings them: $(
+      if [ $family = rpm ]; then echo "sudo dnf install 'tex(NAME.sty)'"; else echo 'apt-file search NAME.sty'; fi)")
+  fi
+fi
+if [ ${#packages[@]} -gt 0 ]; then
+  list=$(printf '%s\n' "${packages[@]}" | tr ' ' '\n' | sort -u | tr '\n' ' ')
+  root=$([ "$(id -u)" = 0 ] || echo 'sudo ')
+  case $family in
+    deb) printf '\n%sapt install --no-install-recommends %s\n' "$root" "$list" ;;
+    rpm) printf '\n%sdnf install %s\n' "$root" "$list" ;;
+  esac
+fi
+if [ ${#hints[@]} -gt 0 ]; then
+  printf '\nNot from the package manager:\n'
+  printf '%s\n' "${hints[@]}" | sort -u | sed 's/^/  /'
+fi
+exit $status

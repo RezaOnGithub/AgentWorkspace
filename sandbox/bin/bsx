@@ -1,0 +1,12 @@
+#!/bin/sh
+# Starts the bsx tool of the blender-sandbox skill, wherever this session has it: in the repository
+# around the current folder, in ~/.claude/skills, or in a plugin. The cloud setup installs this too.
+d=$PWD
+while :; do # walk up from $PWD: a repo's .claude/skills, or a blender-sandbox dir itself
+  f=$d/.claude/skills/blender-sandbox/scripts/bsx; [ "${d##*/}" = blender-sandbox ] && f=$d/scripts/bsx
+  [ -f "$f" ] && exec python3 "$f" "$@"; [ "$d" = / ] && break; d=$(dirname "$d")
+done
+f=$(find -L "${CLAUDE_PROJECT_DIR:-/nonexistent}/.claude/skills" /home/user/*/.claude/skills ~/.claude/skills \
+  ~/.claude/plugins -maxdepth 8 -path '*/blender-sandbox/scripts/bsx' -type f 2>/dev/null | head -1)
+[ -n "$f" ] && exec python3 "$f" "$@"
+echo "bsx: blender-sandbox skill not found (repo .claude/skills, ~/.claude/skills or plugins)" >&2; exit 127

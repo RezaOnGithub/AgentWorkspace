@@ -1,0 +1,1032 @@
+#!/usr/bin/env python3
+"""bsx - test Blender add-ons and drive the Blender GUI on a private virtual display.
+
+  bsx doctor                  what works on this machine, and how to fix the rest
+  bsx test [pytest args]      pytest inside Blender's own Python (background)
+  bsx run -- ARGS             run Blender itself with the same profile and GPU backend
+  bsx up                      start a virtual display and the Blender GUI (+ bridge)
+  bsx eval 'expr or code'     run Python inside the live GUI session
+  bsx shot --grid 100         screenshot (optionally gridded / cropped / scaled)
+  bsx click X Y | key K --at X Y | type TEXT | scroll X Y up 3 | drag ...
+  bsx tab NAME                open the 3D-view sidebar on tab NAME
+  bsx ui                      areas/regions of every window, in screen pixels
+  bsx log --errors            Blender stdout/stderr, or just its tracebacks
+  bsx dev-link DIR            symlink a plugin source dir into Blender, enable it
+  bsx reload NAME             disable, purge and re-enable an add-on in the GUI
+  bsx pip-install PKG         add packages for `bsx test`, without touching Blender
+  bsx down                    stop what `bsx up` started
+  bsx launcher                put a `bsx` command in ~/.local/bin, if there is none yet
+
+It never touches your desktop session, and by default uses its own Blender profile, so your
+preferences and add-ons stay as they are. `bsx <cmd> -h` for details. Environment variables:
+  BSX_BLENDER   Blender executable (default: PATH, then the usual tarball locations)
+  BSX_BACKEND   opengl (default), vulkan, or default (let Blender choose)
+  BSX_PROFILE   "user" for your real Blender profile, or a directory (default: private)
+  BSX_RUN       state, logs, screenshots (default /tmp/bsx-<uid>)
+"""
+
+import argparse
+import functools
+import glob
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+RUN = Path(os.environ.get("BSX_RUN") or f"/tmp/bsx-{os.getuid()}")
+SOCK, STATE, LOG, SHOTS = RUN / "bridge.sock", RUN / "state.json", RUN / "blender.log", RUN / "shots"
+DATA = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "bsx"
+OPENBOX_RC = Path(os.environ.get("BSX_OPENBOX_RC") or HERE.parent / "assets/openbox-rc.xml")
+BACKENDS = ["opengl", "vulkan", "default"]
+BACKEND = os.environ.get("BSX_BACKEND") or "opengl"
+SOFTWARE = re.compile(r"llvmpipe|lavapipe|softpipe|swrast|swiftshader", re.I)
+VULKAN_WARNING = ("Vulkan is running on the CPU here (lavapipe). The 3D viewport may be full of garbled "
+                  "tiles while everything else looks fine. Use --backend opengl for interface work.")
+
+
+def find_blender():
+    if os.environ.get("BSX_BLENDER"):
+        return os.environ["BSX_BLENDER"]
+    found = []
+    for pat in ("/opt/blender*/blender", "/usr/local/blender*/blender", str(Path.home() / "blender*/blender")):
+        found += sorted(glob.glob(pat), reverse=True)
+    return shutil.which("blender") or (found[0] if found else "blender")
+
+
+BLENDER = find_blender()
+
+
+# ---------------------------------------------------------------- helpers
+
+def die(msg, code=1):
+    print(f"bsx: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def make_run_dir():
+    if len(os.fsencode(SOCK)) > 107:  # the kernel's limit for a Unix socket path
+        die(f"BSX_RUN is too long for a socket path ({SOCK}); use a shorter directory")
+    RUN.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if RUN.stat().st_uid != os.getuid():
+        die(f"{RUN} belongs to another user; set BSX_RUN to a directory of your own")
+
+
+def load_state():
+    try:
+        return json.loads(STATE.read_text())
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_state(st):
+    make_run_dir()
+    STATE.write_text(json.dumps(st, indent=1))
+
+
+@functools.lru_cache(None)
+def blender_version():
+    try:
+        out = subprocess.run([BLENDER, "--version"], capture_output=True, text=True, timeout=60)
+    except OSError:
+        die(f"Blender not found ({BLENDER}). Install it or set BSX_BLENDER; see `bsx doctor`")
+    m = re.search(r"Blender (\d+\.\d+)", out.stdout)
+    if not m:
+        die(f"`{BLENDER} --version` failed:\n{(out.stdout + out.stderr)[-1500:]}")
+    return m[1]
+
+
+def version_dir():
+    return DATA / blender_version()
+
+
+def blender_env():
+    """Environment for every Blender process: a private profile, one per Blender version."""
+    e = dict(os.environ)
+    prof = os.environ.get("BSX_PROFILE")
+    if prof != "user":
+        d = Path(prof).expanduser().resolve() if prof else version_dir() / "profile"
+        d.mkdir(parents=True, exist_ok=True)
+        e["BLENDER_USER_RESOURCES"] = str(d)
+    return e
+
+
+def backend_args(backend=None):
+    b = backend or BACKEND
+    return [] if b == "default" else ["--gpu-backend", b]
+
+
+def im(tool):
+    """ImageMagick command: v7 has `magick`, v6 has separate programs."""
+    if tool == "convert" and shutil.which("magick"):
+        return ["magick"]
+    return [tool] if shutil.which(tool) else ["magick", tool]
+
+
+def xenv(display=None):
+    # Only ever our own display: falling back to $DISPLAY would put clicks and
+    # screenshots on the desktop of whoever is using this machine.
+    d = display or load_state().get("display")
+    if not d:
+        die("no GUI session; start one with `bsx up`")
+    e = dict(os.environ)
+    e["DISPLAY"] = d
+    return e
+
+
+def start_time(pid):
+    """Kernel start time of a live process, else None."""
+    try:
+        f = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
+    except (OSError, IndexError):
+        return None
+    return None if f[0] == "Z" else f[19]
+
+
+def alive(proc):
+    # proc is [pid, start time]: after a reboot the pid may belong to something else.
+    return bool(proc) and start_time(proc[0]) == proc[1]
+
+
+def spawn(cmd, logfile, env, pass_fds=()):
+    with open(logfile, "ab") as f:
+        p = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                             env=env, start_new_session=True, pass_fds=pass_fds)
+    return [p.pid, start_time(p.pid)]
+
+
+def wait_for(pred, timeout, what):
+    end = time.time() + timeout
+    while time.time() < end:
+        if pred():
+            return
+        time.sleep(0.2)
+    die(f"timed out after {timeout}s waiting for {what} (see {RUN}/*.log)")
+
+
+def xdo(*args, check=True):
+    return subprocess.run(["xdotool", *map(str, args)], env=xenv(), check=check,
+                          capture_output=True, text=True)
+
+
+def bridge(code, filename="<bsx>", timeout=600, quiet_fail=False):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(str(SOCK))
+    except (FileNotFoundError, ConnectionRefusedError):
+        if quiet_fail:
+            return None
+        die("bridge not reachable; start the GUI with `bsx up`")
+    with s:
+        s.sendall(json.dumps(dict(code=code, filename=filename)).encode(), socket.MSG_NOSIGNAL)
+        s.shutdown(socket.SHUT_WR)
+        buf = b""
+        while chunk := s.recv(65536):
+            buf += chunk
+    return json.loads(buf)
+
+
+def bridge_ok():
+    try:
+        r = bridge("1+1", timeout=2, quiet_fail=True)
+        return bool(r and r.get("result") == 2)
+    except OSError:
+        return False
+
+
+def blender_py(code, factory=True, timeout=300):
+    """Run `code` in a background Blender and return its stdout."""
+    cmd = [BLENDER, "-b"] + (["--factory-startup"] if factory else []) + \
+          ["--python-exit-code", "1", "--python-expr", code]
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=blender_env())
+    if p.returncode:
+        die(f"background Blender failed:\n{p.stdout[-3000:]}{p.stderr[-2000:]}")
+    return p.stdout
+
+
+# ---------------------------------------------------------------- lifecycle
+
+def x_answers(display):
+    return subprocess.run(["xdotool", "getdisplaygeometry"], env=xenv(display), capture_output=True).returncode == 0
+
+
+def start_x(cmd, name, env):
+    """Start an X server on the first free display number; returns (process, display).
+
+    All servers here run with -noreset: otherwise X resets when its last client leaves, and a
+    short-lived xdotool call can cut off a program that is just connecting.
+    """
+    rd, wr = os.pipe()
+    proc = spawn([*cmd, "-displayfd", str(wr)], RUN / f"{name}.log", env, pass_fds=(wr,))
+    os.close(wr)
+    num = b""  # read to the newline: closing the pipe before it arrives kills the server
+    while not num.endswith(b"\n") and select.select([rd], [], [], 20)[0]:
+        chunk = os.read(rd, 32)
+        if not chunk:
+            break
+        num += chunk
+    os.close(rd)
+    num = num.decode().strip()
+    if not num:
+        die(f"{cmd[0]} did not start (see {RUN}/{name}.log)")
+    return proc, f":{num}"
+
+
+def start_xwayland(a, st, env):
+    """Headless Sway + rootful Xwayland: unlike Xvfb, this can use a GPU."""
+    conf, ready = RUN / "sway.conf", RUN / "wayland-display"
+    conf.write_text(f"output HEADLESS-1 resolution {a.size}\ndefault_border none\nxwayland disable\n"
+                    f'exec echo "$WAYLAND_DISPLAY" > {ready}\n')
+    ready.unlink(missing_ok=True)
+    e = dict(env, WLR_BACKENDS="headless", WLR_LIBINPUT_NO_DEVICES="1")
+    node = a.render_node or next((n for n in sorted(glob.glob("/dev/dri/renderD*"))
+                                  if os.access(n, os.R_OK | os.W_OK)), None)
+    e.update({"WLR_RENDER_DRM_DEVICE": node} if node else {"WLR_RENDERER": "pixman"})
+    st["sway"] = spawn(["sway", "--unsupported-gpu", "--config", str(conf)], RUN / "sway.log", e)
+    save_state(st)
+    wait_for(lambda: ready.exists() and ready.read_text().strip(), 20, "Sway")
+    return start_x(["Xwayland", "-geometry", a.size, "-fullscreen", "-noreset"], "x",
+                   dict(env, WAYLAND_DISPLAY=ready.read_text().strip()))
+
+
+def drawn():
+    """True once the window has real content; an undrawn one has only a few colors."""
+    p = subprocess.run([*im("import"), "-window", "root", "-format", "%k", "info:"], env=xenv(),
+                       capture_output=True, text=True)
+    return p.stdout.strip().isdigit() and int(p.stdout) > 50
+
+
+def cmd_up(a):
+    if alive(load_state().get("blender")):
+        die("Blender is already up (`bsx down` first)")
+    if load_state():
+        cmd_down(a)  # leftovers of a session whose Blender crashed
+    for tool in ("xdotool", "Xwayland" if a.server == "xwayland" else "Xvfb"):
+        if not shutil.which(tool) and not (tool == "Xvfb" and a.display):
+            die(f"{tool} is not installed; run `bsx doctor`")
+    make_run_dir()
+    SHOTS.mkdir(exist_ok=True)
+    xdg = RUN / "xdg"
+    xdg.mkdir(mode=0o700, exist_ok=True)
+    env = blender_env()
+    env["XDG_RUNTIME_DIR"] = str(xdg)
+    env.pop("WAYLAND_DISPLAY", None)  # or Blender would open on the user's Wayland desktop
+    st = dict(size=a.size, backend=a.backend)
+    try:
+        _up(a, st, env)
+    except SystemExit:
+        print("bsx: startup failed; stopping what was started (logs are kept)", file=sys.stderr)
+        cmd_down(a)
+        raise
+
+
+def _up(a, st, env):
+    if a.display and x_answers(a.display):
+        st["display"] = a.display
+        geo = subprocess.run(["xdotool", "getdisplaygeometry"], env=xenv(a.display), capture_output=True, text=True)
+        st["size"] = "x".join(geo.stdout.split())
+        print(f"bsx: using the X server that already runs on {a.display}")
+    elif a.server == "xwayland":
+        st["x"], st["display"] = start_xwayland(a, st, env)
+    elif a.display:
+        st["display"] = a.display
+        st["x"] = spawn(["Xvfb", a.display, "-screen", "0", f"{a.size}x24", "-nolisten", "tcp", "-noreset"],
+                        RUN / "x.log", env)
+        wait_for(lambda: x_answers(a.display), 20, "Xvfb")
+    else:
+        st["x"], st["display"] = start_x(["Xvfb", "-screen", "0", f"{a.size}x24", "-nolisten", "tcp", "-noreset"], "x", env)
+    save_state(st)
+    env["DISPLAY"] = st["display"]
+    if a.wm and not shutil.which("openbox"):
+        a.wm = False
+        print("bsx: WARNING openbox is not installed. The main window works, but secondary windows "
+              "(render, preferences) may open off-screen.", file=sys.stderr)
+    if a.wm:
+        st["openbox"] = spawn(["openbox", "--config-file", str(OPENBOX_RC)], RUN / "openbox.log", env)
+        save_state(st)
+        wait_for(lambda: xdo("get_num_desktops", check=False).returncode == 0, 10, "Openbox")
+    cmd = [BLENDER, *backend_args(a.backend)]
+    if a.factory:
+        cmd.append("--factory-startup")
+    if a.debug:
+        cmd += ["--debug-python"]
+    cmd += a.blender_args + ["--python", str(HERE / "bsx_bridge.py")]
+    LOG.write_text("")
+    t0 = time.time()
+    # In the user's own profile, leave the splash preference alone: Blender saves it on exit.
+    splash = "keep" if os.environ.get("BSX_PROFILE") == "user" else "show" if a.splash else "hide"
+    st["blender"] = spawn(cmd, LOG, dict(env, BSX_SOCK=str(SOCK), BSX_SPLASH=splash,
+                                         BSX_SCREEN_HEIGHT=st["size"].split("x")[1]))
+    st["cmd"] = cmd
+    save_state(st)
+
+    def ready():
+        if not alive(st["blender"]):
+            die(f"Blender exited during startup:\n{LOG.read_text()[-3000:]}")
+        return bridge_ok() and xdo("search", "--name", "Blender", check=False).returncode == 0
+
+    wait_for(ready, a.timeout, "Blender window + bridge")
+    if not st.get("sway") and not a.wm:  # nothing maximizes the window: do it here
+        wid = xdo("search", "--name", "Blender").stdout.split()[-1]
+        xdo("windowmove", wid, 0, 0, check=False)
+        xdo("windowsize", wid, *st["size"].split("x"), check=False)
+    wait_for(drawn, 60, "Blender to draw its interface")
+    gpu = bridge("import gpu; (gpu.platform.backend_type_get(), gpu.platform.renderer_get())")
+    backend, renderer = gpu.get("result") or ("?", "?")
+    st["gpu"] = f"{backend} / {renderer}"
+    save_state(st)
+    print(f"bsx: up in {time.time() - t0:.1f}s  display={st['display']} size={st['size']} "
+          f"gpu={backend} ({renderer}) wm={'openbox' if a.wm else 'none'}  log={LOG}")
+    if a.backend != "default" and backend.lower() != a.backend:
+        print(f"bsx: WARNING asked for {a.backend} but Blender uses {backend}; a warning dialog may be on "
+              "screen (take a shot; dismiss it with `bsx key Escape --at 960 540`). If this Blender has no "
+              f"{a.backend} backend, use --backend default.", file=sys.stderr)
+    if backend == "VULKAN" and SOFTWARE.search(renderer):
+        print(f"bsx: WARNING {VULKAN_WARNING}", file=sys.stderr)
+
+
+def quit_blender(proc):
+    """Let Blender quit by itself: it saves changed preferences then, but not on SIGTERM."""
+    try:
+        r = bridge("bpy.app.timers.register(lambda: bpy.ops.wm.quit_blender() and None, first_interval=0.1)",
+                   timeout=5, quiet_fail=True)
+    except (OSError, ValueError):  # busy, or died while answering
+        r = None
+    end = time.time() + 10
+    while r and r.get("ok") and time.time() < end:
+        if not alive(proc):
+            return
+        time.sleep(0.1)
+    if alive(proc):
+        print("bsx: Blender did not quit by itself; stopping it. Unsaved preference changes are lost", file=sys.stderr)
+
+
+def cmd_down(a):
+    st = load_state()
+    if alive(st.get("blender")):
+        quit_blender(st["blender"])
+    pids = [(k, st.get(k)) for k in ("blender", "openbox", "x", "sway") if st.get(k)]
+    for _, pid in pids:
+        if alive(pid):
+            os.kill(pid[0], signal.SIGTERM)
+    end = time.time() + 10
+    while time.time() < end and any(alive(p) for _, p in pids):
+        time.sleep(0.2)
+    for k, pid in pids:
+        if alive(pid):
+            os.kill(pid[0], signal.SIGKILL)
+            print(f"bsx: killed {k} ({pid[0]})")
+    SOCK.unlink(missing_ok=True)
+    STATE.unlink(missing_ok=True)
+    print("bsx: down" + (f" (stopped {', '.join(k for k, _ in pids)})" if pids else " (nothing ran)"))
+
+
+def cmd_status(a):
+    st = load_state()
+    if not st:
+        print("bsx: not up")
+        return
+    for k in ("sway", "x", "openbox", "blender"):
+        if k in st:
+            print(f"{k:8} pid {st[k][0]:<7} {'running' if alive(st[k]) else 'DEAD'}")
+    print(f"bridge   {'responding' if bridge_ok() else 'NOT responding'}  ({SOCK})")
+    print(f"display  {st.get('display')}  size {st.get('size')}  gpu {st.get('gpu', '?')}")
+    print("windows:")
+    cmd_windows(a)
+
+
+# ---------------------------------------------------------------- input
+
+def sync():
+    """Wait until Blender's main loop has caught up with the input sent so far.
+
+    Fixed delays are not enough on a slow or busy machine, where one redraw can take seconds.
+    A bridge reply shows that the loop went round; the second one comes after the redraw.
+    """
+    try:
+        for _ in range(2):
+            if bridge("None", timeout=60, quiet_fail=True) is None:
+                return
+            time.sleep(0.05)
+    except OSError:  # includes the socket timeout
+        die("Blender has been busy for 60 s (rendering?), so input would be lost; `bsx wait --idle` first")
+
+
+def hover(x, y, delay=0.3):
+    sync()  # finish redraws caused by earlier commands
+    xdo("mousemove", x, y)
+    time.sleep(delay)
+    sync()
+
+
+def _press(button, double=False):
+    xdo("mousedown", button)
+    time.sleep(0.08)
+    xdo("mouseup", button)
+    if double:
+        time.sleep(0.08)
+        xdo("mousedown", button)
+        time.sleep(0.08)
+        xdo("mouseup", button)
+
+
+def cmd_click(a):
+    # Blender ignores a press that arrives in the same instant as the motion
+    # event that put the pointer there (you get a tooltip instead), so move,
+    # wait, then press and release as separate events.
+    hover(a.x, a.y, 0.35)
+    _press({"left": 1, "middle": 2, "right": 3}[a.button], a.double)
+    time.sleep(a.settle)
+
+
+def cmd_move(a):
+    xdo("mousemove", a.x, a.y)
+    time.sleep(a.settle)
+
+
+def cmd_drag(a):
+    b = {"left": 1, "middle": 2, "right": 3}[a.button]
+    hover(a.x1, a.y1)
+    xdo("mousedown", b)
+    steps = max(4, int(max(abs(a.x2 - a.x1), abs(a.y2 - a.y1)) / 20))
+    for i in range(1, steps + 1):
+        xdo("mousemove", a.x1 + (a.x2 - a.x1) * i // steps, a.y1 + (a.y2 - a.y1) * i // steps)
+        time.sleep(0.02)
+    time.sleep(0.1)
+    xdo("mouseup", b)
+    time.sleep(a.settle)
+
+
+# Some xdotool and keymap combinations (Ubuntu 26.04) send F1..F12 with an extra Alt, which
+# triggers other shortcuts. Raw keycodes do not have that problem; these are the same on Linux X servers.
+F_KEYS = {f"F{n}": str(66 + n) for n in range(1, 11)}
+F_KEYS.update(F11="95", F12="96")
+
+
+def cmd_key(a):
+    # Blender routes key events to the area under the pointer: hover first.
+    if a.at:
+        hover(*a.at)
+    for k in a.keys:
+        xdo("key", "--delay", "60", "+".join(F_KEYS.get(part, part) for part in k.split("+")))
+        time.sleep(0.1)
+    time.sleep(a.settle)
+
+
+def cmd_type(a):
+    if a.at:
+        hover(*a.at)
+    xdo("type", "--delay", "40", a.text)
+    time.sleep(a.settle)
+
+
+def cmd_scroll(a):
+    hover(a.x, a.y)
+    for _ in range(a.n):
+        xdo("click", 4 if a.direction == "up" else 5)
+        time.sleep(0.05)
+    time.sleep(a.settle)
+
+
+def _sidebar_region(area_type):
+    for w in bridge("ui()")["result"]:
+        for ar in w["areas"]:
+            if ar["type"] == area_type:
+                for rg in ar["regions"]:
+                    if rg["type"] == "UI":
+                        return rg
+    return None
+
+
+def cmd_tab(a):
+    # Blender builds the list of tabs when it draws the sidebar. Until then
+    # Region.active_panel_category is read-only and show_tab() returns False.
+    r = bridge(f"show_sidebar({a.area!r})")
+    end = time.time() + 20
+    while r.get("ok"):
+        sync()
+        r = bridge(f"show_tab({a.name!r}, {a.area!r})")
+        if r.get("result") or time.time() > end:
+            break
+        time.sleep(0.2)
+    if not r.get("ok"):
+        die(r["error"].strip().splitlines()[-1])
+    sync()
+    rg = _sidebar_region(a.area)
+    if not r.get("result") or not rg or rg.get("tab") != a.name:
+        die(f"could not switch the {a.area} sidebar to tab {a.name!r}")
+    x, y, w, h = rg["rect"]
+    print(f"bsx: tab {a.name}  (sidebar x={x} y={y} w={w} h={h})")
+
+
+def cmd_windows(a):
+    for wid in xdo("search", "--onlyvisible", "--name", ".", check=False).stdout.split():
+        geo = dict(re.findall(r"(\w+)=(-?\d+)", xdo("getwindowgeometry", "--shell", wid, check=False).stdout))
+        name = xdo("getwindowname", wid, check=False).stdout.strip()
+        if geo and int(geo["WIDTH"]) > 1:
+            print(f"  {wid:<10} x={geo['X']} y={geo['Y']} w={geo['WIDTH']} h={geo['HEIGHT']}  {name}")
+
+
+def cmd_focus(a):
+    r = xdo("search", "--name", a.pattern, check=False)
+    ids = r.stdout.split()
+    if not ids:
+        die(f"no window matches {a.pattern!r}")
+    if xdo("windowactivate", "--sync", ids[-1], check=False).returncode:  # no window manager
+        xdo("windowraise", ids[-1], check=False)
+        xdo("windowfocus", ids[-1], check=False)
+    if not a.keep_size:
+        # Blender sizes its secondary windows (render, preferences) itself after
+        # they are mapped, which overrides Openbox's "maximized" rule.
+        xdo("windowsize", ids[-1], *load_state().get("size", "1920x1080").split("x"), check=False)
+        xdo("windowmove", ids[-1], 0, 0, check=False)
+        time.sleep(0.3)
+        geo = xdo("getwindowgeometry", "--shell", ids[-1], check=False).stdout
+        off = [int(m) for m in re.findall(r"^[XY]=(-?\d+)", geo, re.M)]
+        if any(off):  # the window manager placed it a few pixels off
+            xdo("windowmove", ids[-1], *(-v for v in off), check=False)
+    time.sleep(1.5)  # software rendering: a full-window redraw takes a moment
+    print(xdo("getwindowname", ids[-1], check=False).stdout.strip())
+
+
+# ---------------------------------------------------------------- screenshots
+
+def cmd_shot(a):
+    xenv()  # fail early without a session
+    SHOTS.mkdir(parents=True, exist_ok=True)
+    out = Path(a.output) if a.output else SHOTS / time.strftime("shot-%H%M%S.png")
+    if out.exists() and not a.output:
+        out = out.with_name(out.stem + f"-{int(time.time() * 1000) % 1000:03d}.png")
+    raw = RUN / ".raw.png"
+    subprocess.run([*im("import"), "-window", "root", str(raw)], env=xenv(), check=True)
+    ops = []
+    ox = oy = 0
+    if a.crop:
+        m = re.fullmatch(r"(\d+)x(\d+)\+(\d+)\+(\d+)", a.crop)
+        if not m:
+            die("--crop takes WxH+X+Y, e.g. 600x400+1300+40")
+        w, h, ox, oy = map(int, m.groups())
+        ops += ["-crop", a.crop, "+repage"]
+    else:
+        w, h = map(int, load_state().get("size", "1920x1080").split("x"))
+    if a.grid:
+        # Lines and labels use absolute screen coordinates, also when cropped.
+        g, draw = a.grid, []
+        for x in range((ox // g + 1) * g, ox + w, g):
+            draw += ["-draw", f"line {x - ox},0 {x - ox},{h}"]
+        for y in range((oy // g + 1) * g, oy + h, g):
+            draw += ["-draw", f"line 0,{y - oy} {w},{y - oy}"]
+        labels = []
+        for x in range((ox // g + 1) * g, ox + w, g):
+            labels += ["-draw", f"text {x - ox + 2},12 '{x}'"]
+        for y in range((oy // g + 1) * g, oy + h, g):
+            labels += ["-draw", f"text 2,{y - oy - 2} '{y}'"]
+        ops += ["-stroke", "rgba(255,0,255,0.45)", "-strokewidth", "1", *draw,
+                "-stroke", "none", "-fill", "#ff40ff", "-pointsize", "12", *labels]
+    if a.scale and a.scale != 100:
+        ops += ["-resize", f"{a.scale}%"]
+    if ops:
+        subprocess.run([*im("convert"), str(raw), *ops, str(out)], check=True)
+        raw.unlink()
+    else:
+        shutil.move(raw, out)  # not Path.replace: the target may be on another filesystem
+    print(out)
+
+
+# ---------------------------------------------------------------- introspection
+
+def _print_eval(r, raw):
+    if raw:
+        print(json.dumps(r, indent=1))
+    else:
+        if r.get("stdout"):
+            print(r["stdout"], end="" if r["stdout"].endswith("\n") else "\n")
+        if r.get("stderr"):
+            print(r["stderr"], end="", file=sys.stderr)
+        if "result" in r:
+            res = r["result"]
+            print(res if isinstance(res, str) else json.dumps(res, indent=1))
+        if not r.get("ok"):
+            print(r.get("error", "error"), file=sys.stderr, end="")
+    if not r.get("ok"):
+        sys.exit(1)
+
+
+def cmd_eval(a):
+    if a.file:
+        code, name = Path(a.file).read_text(), a.file
+    elif a.code in (None, "-"):
+        code, name = sys.stdin.read(), "<stdin>"
+    else:
+        code, name = a.code, "<bsx eval>"
+    _print_eval(bridge(code, name, a.timeout), a.json)
+
+
+def cmd_ui(a):
+    r = bridge("ui()")
+    if not r.get("ok"):
+        _print_eval(r, False)
+    if a.json:
+        print(json.dumps(r["result"], indent=1))
+        return
+    for w in r["result"]:
+        print(f"window {w['index']}  rect={w['rect']}  workspace={w['workspace']}")
+        for ar in w["areas"]:
+            x, y, ww, hh = ar["rect"]
+            print(f"  {ar['ui_type']:<22} x={x:<5} y={y:<5} w={ww:<5} h={hh:<5} "
+                  f"center=({x + ww // 2},{y + hh // 2})")
+            for rg in ar["regions"]:
+                x, y, ww, hh = rg["rect"]
+                tab = f"  tab={rg['tab']}" if "tab" in rg else ""
+                print(f"      {rg['type']:<18} x={x:<5} y={y:<5} w={ww:<5} h={hh:<5}{tab}")
+
+
+def cmd_log(a):
+    if not LOG.exists():
+        die(f"no log at {LOG}")
+    lines = LOG.read_text(errors="replace").splitlines()
+    if a.errors:
+        blocks, cur, message = [], None, False  # message: the traceback's last line is still to come
+        for line in lines:
+            if line.startswith("Traceback") or re.match(r"^(Error|ERROR)\b", line):
+                cur, message = [line], line.startswith("Traceback")
+                blocks.append(cur)
+            elif cur is not None and line.startswith((" ", "\t")):
+                cur.append(line)
+            elif message:  # "ValueError: ...", "json.decoder.JSONDecodeError: ...", "KeyboardInterrupt"
+                cur.append(line)
+                message = False
+            else:
+                cur = None
+        lines = [ln for b in blocks for ln in b + ["---"]]
+        if not lines:
+            print("bsx: no tracebacks in log")
+            return
+    if a.grep:
+        lines = [ln for ln in lines if re.search(a.grep, ln)]
+    print("\n".join(lines[-a.n:]))
+
+
+def cmd_wait(a):
+    if a.log:
+        rx = re.compile(a.log)
+        wait_for(lambda: LOG.exists() and rx.search(LOG.read_text(errors="replace")), a.timeout,
+                 f"log /{a.log}/")
+    if a.file:
+        wait_for(lambda: Path(a.file).exists(), a.timeout, a.file)
+    if a.idle:
+        wait_for(bridge_ok, a.timeout, "bridge (Blender busy?)")
+    print("bsx: ok")
+
+
+# ---------------------------------------------------------------- plugin dev
+
+def _plugin_info(src):
+    src = Path(src).resolve()
+    man = src / "blender_manifest.toml"
+    if man.exists():
+        m = re.search(r"""^id\s*=\s*["']([^"']+)["']""", man.read_text(), re.M)
+        pid = m[1] if m else die(f"no id in {man}")
+        return src, "extension", pid, f"bl_ext.user_default.{pid}"
+    if (src / "__init__.py").exists() and "bl_info" in (src / "__init__.py").read_text():
+        return src, "legacy", src.name, src.name
+    die(f"{src} has neither blender_manifest.toml nor an __init__.py with bl_info")
+
+
+def cmd_dev_link(a):
+    src, kind, pid, module = _plugin_info(a.src)
+    kind_key = "EXTENSIONS" if kind == "extension" else "SCRIPTS"
+    sub = "user_default" if kind == "extension" else "addons"
+    out = blender_py("import bpy; print('BSXDIR=' + bpy.utils.user_resource("
+                     f"{kind_key!r}, path={sub!r}, create=True))")
+    base = Path(re.search(r"BSXDIR=(.*)", out).group(1).strip())
+    dest = base / pid
+    if dest.is_symlink() or dest.exists():
+        if dest.is_symlink() and dest.resolve() == src:
+            print(f"bsx: already linked {dest} -> {src}")
+        elif dest.is_symlink() or a.force:
+            shutil.rmtree(dest) if (dest.is_dir() and not dest.is_symlink()) else dest.unlink()
+        else:
+            die(f"{dest} exists and is not a symlink (installed copy?). Re-run with --force to replace it.")
+    if not dest.is_symlink():
+        dest.symlink_to(src, target_is_directory=True)
+        print(f"bsx: linked {dest} -> {src}")
+    enable = ("import addon_utils, bpy\n"
+              "def _raise(e):\n    raise e\n"
+              f"m = addon_utils.enable({module!r}, default_set=True, handle_error=_raise)\n"
+              "assert m, 'enable failed'\n")
+    if bridge_ok():
+        r = bridge(enable + f"{module!r} in bpy.context.preferences.addons")
+        _print_eval(r, False)
+        print("bsx: enabled in the running GUI. `bsx down` saves the preferences;"
+              " run `bsx eval 'bpy.ops.wm.save_userpref()'` to save them now.")
+    else:
+        blender_py(enable + "bpy.ops.wm.save_userpref()", factory=False)
+        print(f"bsx: enabled {module} and saved preferences")
+    print(f"module: {module}")
+
+
+RELOAD = r"""
+import addon_utils, sys, bpy
+name = {name!r}
+mods = [m for m in bpy.context.preferences.addons.keys() if m == name or m.endswith("." + name)]
+mod = mods[0] if mods else (name if "." in name else None)
+if mod is None:
+    raise LookupError(f"add-on {{name!r}} is not enabled; known: {{list(bpy.context.preferences.addons.keys())}}")
+if mod in bpy.context.preferences.addons:
+    addon_utils.disable(mod, default_set=True)
+for k in [k for k in sys.modules if k == mod or k.startswith(mod + ".")]:
+    del sys.modules[k]
+def _raise(e):
+    raise e
+addon_utils.enable(mod, default_set=True, handle_error=_raise)
+for w in bpy.context.window_manager.windows:
+    for ar in w.screen.areas:
+        ar.tag_redraw()
+f"reloaded {{mod}}"
+"""
+
+
+def cmd_reload(a):
+    _print_eval(bridge(RELOAD.format(name=a.name)), False)
+
+
+def blender_python():
+    out = blender_py("import sys; print('BSXPY=' + sys.executable)")
+    return re.search(r"BSXPY=(.*)", out).group(1).strip()
+
+
+def site_dir():
+    return version_dir() / "site"
+
+
+def has_pytest():
+    code = (f"import sys; sys.path.append({str(site_dir())!r}); import importlib.util as u; "
+            "print('BSXPYTEST=' + str(bool(u.find_spec('pytest'))))")
+    return "BSXPYTEST=True" in blender_py(code)
+
+
+def cmd_pip_install(a):
+    d = site_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    rc = subprocess.run([blender_python(), "-m", "pip", "install", "--upgrade", "--target", str(d), *a.packages]).returncode
+    if rc:
+        die("pip failed. If this Blender (a distribution package, say) has no pip, use another Python of the "
+            f"same version, or uv:  uv pip install --target {d} {' '.join(a.packages)}")
+    print(f"bsx: installed into {d}, which `bsx test` puts on sys.path")
+
+
+def cmd_test(a):
+    args = a.pytest_args or ["-q"]
+    if not has_pytest():
+        die("pytest is not available to Blender's Python; run `bsx pip-install pytest`")
+    code = (f"import sys; sys.path.append({str(site_dir())!r}); import pytest; sys.argv = ['pytest']; "
+            f"sys.exit(int(pytest.main({args!r})))")
+    cmd = [BLENDER, *backend_args(), "-b"] + (["--factory-startup"] if a.factory else []) + \
+          ["--python-exit-code", "1", "--python-expr", code]
+    sys.exit(subprocess.run(cmd, env=blender_env()).returncode)
+
+
+def cmd_run(a):
+    args = a.args[1:] if a.args[:1] == ["--"] else a.args
+    own = args[:args.index("--")] if "--" in args else args
+    pre = [] if "--gpu-backend" in own else backend_args()
+    sys.exit(subprocess.run([BLENDER, *pre, *args], env=blender_env()).returncode)
+
+
+LAUNCHER_MARK = "# written by `bsx launcher`"
+
+
+def cmd_launcher(a):
+    dest = Path.home() / ".local/bin/bsx"
+    first = shutil.which("bsx")
+    if first and first != str(dest) and not a.force:
+        print(f"bsx: `bsx` is already in PATH ({first}); wrote nothing. `bsx doctor` shows which copy of the "
+              "skill it runs; --force writes a launcher for this copy anyway")
+        return
+    if dest.exists() and LAUNCHER_MARK not in dest.read_text(errors="replace"):
+        die(f"{dest} exists and was not written by bsx; leaving it alone")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(f"#!/bin/sh\n{LAUNCHER_MARK}\nexec python3 '{HERE / 'bsx'}' \"$@\"\n")
+    dest.chmod(0o755)
+    print(f"bsx: wrote {dest}")
+    first = shutil.which("bsx")
+    if first != str(dest):
+        print(f"bsx: WARNING `bsx` currently runs {first or 'nothing'}: put {dest.parent} first in PATH, "
+              f"or call {dest} directly", file=sys.stderr)
+
+
+def cmd_doctor(a):
+    bad = dict(headless=0, gui=0)
+    apt = []
+
+    def check(layer, name, good, fix="", pkg=None):
+        if not good:
+            bad[layer] += 1
+            if pkg:
+                apt.append(pkg)
+        print(f"{'ok  ' if good else 'FAIL'} {name}" + (f"\n       {fix}" if fix and not good else ""))
+        return good
+
+    def info(text):
+        print(f"info {text}")
+
+    info(f"this copy of bsx: {HERE / 'bsx'}")
+    print("Headless (test, run, dev-link)")
+    p = None
+    if check("headless", f"Blender: {BLENDER}", shutil.which(BLENDER),
+             "download the official Linux build from https://www.blender.org/download/ and set BSX_BLENDER"):
+        probe = ("import sys, gpu\ntry:\n    getattr(gpu, 'init', lambda: None)()\n"
+                 "    r = gpu.platform.renderer_get()\nexcept Exception as e:\n    r = f'unavailable ({e})'\n"
+                 "print('BSXGPU=' + r)\nprint('BSXOK')")
+        p = subprocess.run([BLENDER, *backend_args(), "-b", "--factory-startup", "--python-expr", probe],
+                           capture_output=True, text=True, timeout=180, env=blender_env())
+        check("headless", "runs in the background" + (f": Blender {blender_version()}" if "BSXOK" in p.stdout else ""),
+              "BSXOK" in p.stdout, (p.stderr or p.stdout)[-600:])
+    if p and "BSXOK" in p.stdout:
+        check("headless", "pytest for Blender's Python", has_pytest(), "bsx pip-install pytest")
+        if tuple(map(int, blender_version().split("."))) < (5, 0):
+            info("this skill was written for Blender 5.x; expect differences on older versions")
+        renderer = re.search(r"BSXGPU=(.*)", p.stdout)[1]
+        info(f"{BACKEND} renderer: {renderer}" + (" = software, no GPU" if SOFTWARE.search(renderer) else ""))
+        if BACKEND == "vulkan" and SOFTWARE.search(renderer):
+            info(VULKAN_WARNING)
+        prof = blender_env().get("BLENDER_USER_RESOURCES")
+        info(f"profile: {prof or 'your own Blender profile (BSX_PROFILE=user)'}")
+
+    print("GUI (up, eval, shot, click, ...)")
+    check("gui", "Linux", sys.platform.startswith("linux"), "the GUI commands need Linux with an X server")
+    check("gui", "Xvfb", shutil.which("Xvfb"), pkg="xvfb")
+    check("gui", "xdotool", shutil.which("xdotool"), pkg="xdotool")
+    check("gui", "ImageMagick", shutil.which("magick") or (shutil.which("import") and shutil.which("convert")),
+          pkg="imagemagick")
+    if not shutil.which("openbox"):
+        apt.append("openbox")
+        info("Openbox is missing: optional, but without it secondary windows may open off-screen")
+    if apt:
+        print(f"       Debian/Ubuntu: sudo apt-get install -y {' '.join(apt)}")
+    nodes = [n for n in sorted(glob.glob("/dev/dri/renderD*")) if os.access(n, os.R_OK | os.W_OK)]
+    if nodes:
+        extra = "" if shutil.which("sway") and shutil.which("Xwayland") else " (needs the sway and xwayland packages)"
+        info(f"GPU render nodes: {' '.join(nodes)}. Xvfb draws OpenGL on the CPU anyway; "
+             f"`bsx up --server xwayland` can use the GPU{extra}")
+    st = load_state()
+    if st:
+        info(f"GUI session: blender {'running' if alive(st.get('blender')) else 'NOT running'}, "
+             f"bridge {'responding' if bridge_ok() else 'not responding'}, gpu {st.get('gpu', '?')}")
+    print(f"\nheadless: {'NOT ready' if bad['headless'] else 'ready'}   GUI: "
+          f"{'NOT ready' if bad['headless'] or bad['gui'] else 'ready'}")
+    sys.exit(1 if bad["headless"] or bad["gui"] else 0)
+
+
+# ---------------------------------------------------------------- CLI
+
+def main():
+    p = argparse.ArgumentParser(prog="bsx", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sp = p.add_subparsers(dest="cmd", required=True)
+    settle = dict(type=float, default=0.6, help="seconds to wait afterwards (default 0.6)")
+
+    s = sp.add_parser("up", help="start a virtual display, Openbox and the Blender GUI with the bridge")
+    s.add_argument("--display", help="use the X server on this display, or start Xvfb there "
+                   "(default: a new Xvfb on the first free number)")
+    s.add_argument("--server", choices=["xvfb", "xwayland"], default="xvfb",
+                   help="xvfb: software OpenGL, works everywhere (default). "
+                        "xwayland: headless Sway + Xwayland, which can use a GPU")
+    s.add_argument("--render-node", help="with --server xwayland: e.g. /dev/dri/renderD129 (default: first usable)")
+    s.add_argument("--size", default="1920x1080", help="screen size, WxH")
+    s.add_argument("--backend", choices=BACKENDS, default=BACKEND,
+                   help=f"Blender GPU backend (default {BACKEND}; avoid vulkan on software drivers)")
+    s.add_argument("--no-wm", dest="wm", action="store_false", help="skip the window manager (Openbox)")
+    s.add_argument("--factory", action="store_true", help="--factory-startup (no user add-ons)")
+    s.add_argument("--splash", action="store_true", help="keep the splash screen")
+    s.add_argument("--debug", action="store_true", help="add --debug-python (more Python diagnostics in the log)")
+    s.add_argument("--timeout", type=float, default=90)
+    s.add_argument("blender_args", nargs="*", help="after --: extra Blender args, e.g. a .blend")
+    s.set_defaults(fn=cmd_up)
+
+    sp.add_parser("doctor", help="check Blender, pytest, the GUI tools and the renderer; installs nothing").set_defaults(fn=cmd_doctor)
+    sp.add_parser("down", help="stop everything `bsx up` started").set_defaults(fn=cmd_down)
+    sp.add_parser("status", help="processes, bridge, windows").set_defaults(fn=cmd_status)
+
+    s = sp.add_parser("shot", help="screenshot the whole screen; prints the PNG path")
+    s.add_argument("-o", "--output")
+    s.add_argument("--crop", help="WxH+X+Y in screen pixels")
+    s.add_argument("--grid", type=int, help="overlay a labelled grid every N px (absolute coords)")
+    s.add_argument("--scale", type=int, default=100, help="resize percent (after crop/grid)")
+    s.set_defaults(fn=cmd_shot)
+
+    s = sp.add_parser("click", help="click at screen X Y")
+    s.add_argument("x", type=int); s.add_argument("y", type=int)
+    s.add_argument("--button", choices=["left", "middle", "right"], default="left")
+    s.add_argument("--double", action="store_true")
+    s.add_argument("--settle", **settle)
+    s.set_defaults(fn=cmd_click)
+
+    s = sp.add_parser("move", help="move the pointer (hover, tooltips)")
+    s.add_argument("x", type=int); s.add_argument("y", type=int)
+    s.add_argument("--settle", **settle)
+    s.set_defaults(fn=cmd_move)
+
+    s = sp.add_parser("drag", help="press at X1 Y1, move to X2 Y2, release")
+    for n in ("x1", "y1", "x2", "y2"):
+        s.add_argument(n, type=int)
+    s.add_argument("--button", choices=["left", "middle", "right"], default="left")
+    s.add_argument("--settle", **settle)
+    s.set_defaults(fn=cmd_drag)
+
+    s = sp.add_parser("key", help="press xdotool key names: n, F3, ctrl+s, Escape, Return")
+    s.add_argument("keys", nargs="+")
+    s.add_argument("--at", nargs=2, type=int, metavar=("X", "Y"),
+                   help="hover here first (keys go to the area under the pointer)")
+    s.add_argument("--settle", **settle)
+    s.set_defaults(fn=cmd_key)
+
+    s = sp.add_parser("type", help="type text")
+    s.add_argument("text")
+    s.add_argument("--at", nargs=2, type=int, metavar=("X", "Y"))
+    s.add_argument("--settle", **settle)
+    s.set_defaults(fn=cmd_type)
+
+    s = sp.add_parser("scroll", help="mouse wheel at X Y")
+    s.add_argument("x", type=int); s.add_argument("y", type=int)
+    s.add_argument("direction", choices=["up", "down"]); s.add_argument("n", type=int, nargs="?", default=1)
+    s.add_argument("--settle", **settle)
+    s.set_defaults(fn=cmd_scroll)
+
+    s = sp.add_parser("tab", help="open an area's sidebar (N panel) and switch to tab NAME")
+    s.add_argument("name")
+    s.add_argument("--area", default="VIEW_3D", help="area type (default VIEW_3D)")
+    s.set_defaults(fn=cmd_tab)
+
+    sp.add_parser("windows", help="list X windows with geometry").set_defaults(fn=cmd_windows)
+    s = sp.add_parser("focus", help="raise, focus and maximize the window whose title matches")
+    s.add_argument("pattern", help="regex on the window title, e.g. 'Blender Render' or 'Blender [0-9]'")
+    s.add_argument("--keep-size", action="store_true", help="do not maximize")
+    s.set_defaults(fn=cmd_focus)
+
+    s = sp.add_parser("eval", help="run Python in the live GUI (last expression is printed)")
+    s.add_argument("code", nargs="?", help="code, or - for stdin")
+    s.add_argument("-f", "--file")
+    s.add_argument("--json", action="store_true", help="print the raw JSON reply")
+    s.add_argument("--timeout", type=float, default=600)
+    s.set_defaults(fn=cmd_eval)
+
+    s = sp.add_parser("ui", help="windows/areas/regions with screen rects and sidebar tabs")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_ui)
+
+    s = sp.add_parser("log", help="Blender's stdout/stderr")
+    s.add_argument("-n", type=int, default=40, help="last N lines (default 40)")
+    s.add_argument("--grep")
+    s.add_argument("--errors", action="store_true", help="only tracebacks / error lines")
+    s.set_defaults(fn=cmd_log)
+
+    s = sp.add_parser("wait", help="wait for a log line, a file, or the bridge to be free")
+    s.add_argument("--log", help="regex to find in blender.log")
+    s.add_argument("--file")
+    s.add_argument("--idle", action="store_true", help="wait until the bridge answers")
+    s.add_argument("--timeout", type=float, default=120)
+    s.set_defaults(fn=cmd_wait)
+
+    s = sp.add_parser("dev-link", help="symlink a plugin source dir into Blender and enable it")
+    s.add_argument("src")
+    s.add_argument("--force", action="store_true", help="replace an installed (non-symlink) copy")
+    s.set_defaults(fn=cmd_dev_link)
+
+    s = sp.add_parser("reload", help="re-import an enabled add-on in the live GUI")
+    s.add_argument("name", help="module name or extension id, e.g. my_addon")
+    s.set_defaults(fn=cmd_reload)
+
+    s = sp.add_parser("test", help="pytest inside background Blender (args after --)")
+    s.add_argument("--factory", action="store_true", help="--factory-startup")
+    s.add_argument("pytest_args", nargs="*")
+    s.set_defaults(fn=cmd_test)
+
+    s = sp.add_parser("pip-install", help="install packages for `bsx test` in a private directory")
+    s.add_argument("packages", nargs="+")
+    s.set_defaults(fn=cmd_pip_install)
+
+    s = sp.add_parser("run", help="run Blender with bsx's profile and backend (args after --)")
+    s.add_argument("args", nargs=argparse.REMAINDER)
+    s.set_defaults(fn=cmd_run)
+
+    s = sp.add_parser("launcher", help="write ~/.local/bin/bsx, unless PATH already has a `bsx`")
+    s.add_argument("--force", action="store_true", help="write it even if there is another `bsx`")
+    s.set_defaults(fn=cmd_launcher)
+
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # end quietly in `bsx ... | head`
+    a = p.parse_args()
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()

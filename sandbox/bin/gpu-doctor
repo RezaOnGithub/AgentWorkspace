@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""Show which GPU paths really work in this container.
+
+  gpu-doctor            device nodes, drivers, Blender's backends, Cycles devices
+  gpu-doctor --render   also render a small image with EEVEE and each Cycles device
+
+Software rendering is a silent fallback almost everywhere, so this looks at the
+renderer that was actually used. Exits 1 if $EXPECT_GPU (none, intel, nvidia) is
+not what Blender got.
+"""
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+EXPECT = os.environ.get("EXPECT_GPU", "none")
+VENDORS = {"0x8086": "Intel", "0x10de": "NVIDIA", "0x1002": "AMD"}
+WANT_CYCLES = {"intel": ["ONEAPI"], "nvidia": ["OPTIX", "CUDA"]}.get(EXPECT, [])
+SOFTWARE = re.compile(r"llvmpipe|softpipe|lavapipe|swrast", re.I)
+problems = []
+
+
+def run(cmd, timeout=180):
+    # Offscreen tests must not pick up a virtual display that happens to be running.
+    env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY")}
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env, errors="replace")
+        return p.returncode, p.stdout + p.stderr
+    except FileNotFoundError:
+        return 127, f"{cmd[0]}: not installed"
+    except subprocess.TimeoutExpired:
+        return 124, f"{cmd[0]}: timed out after {timeout}s"
+
+
+def line(ok, name, text):
+    print(f"  {'ok  ' if ok else 'FAIL' if ok is False else '--  '} {name:<20} {text}")
+
+
+def blender(code, *args):
+    code = "import json\ndef out(**k): print('@@' + json.dumps(k), flush=True)\n" + code
+    rc, log = run(["blender", *args, "-b", "--factory-startup", "--python-exit-code", "1", "--python-expr", code])
+    m = re.findall(r"^@@(.*)$", log, re.M)
+    return (json.loads(m[-1]) if m else None), log
+
+
+def tail(log):
+    lines = [ln for ln in log.strip().splitlines() if ln.strip()]
+    return lines[-1][:150] if lines else "no output"
+
+
+def nodes():
+    print("Device nodes")
+    found = sorted(glob.glob("/dev/dri/renderD*"))
+    for n in found:
+        dev = Path("/sys/class/drm") / Path(n).name / "device"
+        try:
+            vendor = (dev / "vendor").read_text().strip()
+        except OSError:
+            vendor = "?"
+        driver = os.path.basename(os.path.realpath(dev / "driver")) if (dev / "driver").exists() else "?"
+        ok = os.access(n, os.R_OK | os.W_OK)
+        hint = "" if ok else f"  no access: add group {os.stat(n).st_gid} (RENDER_GID in .env)"
+        line(ok, n, f"{VENDORS.get(vendor, vendor)}, driver {driver}{hint}")
+        if not ok:
+            problems.append(f"{n} is not readable and writable")
+    nv = sorted(glob.glob("/dev/nvidia[0-9]*"))
+    if nv:
+        line(True, "/dev/nvidia*", " ".join(nv))
+    if not found and not nv:
+        line(None, "none", "software rendering only")
+    if EXPECT == "intel" and not found:
+        problems.append("no /dev/dri/renderD* node was passed in")
+    if EXPECT == "nvidia" and not nv:
+        problems.append("no /dev/nvidia* node: is the CDI device or --gpus set?")
+
+
+def drivers():
+    print("Drivers")
+    _, log = run(["vulkaninfo", "--summary"])
+    names = re.findall(r"deviceName\s*=\s*(.+)", log)
+    line(bool(names), "Vulkan", ", ".join(names) or tail(log))
+    if EXPECT == "intel":
+        _, log = run(["clinfo", "-l"])
+        devs = [s.strip() for s in log.splitlines() if "Device" in s]
+        line(bool(devs), "OpenCL", " / ".join(devs) or tail(log))
+    if EXPECT == "nvidia":
+        rc, log = run(["nvidia-smi", "--query-gpu=name,driver_version", "--format=csv,noheader"])
+        line(rc == 0, "nvidia-smi", " / ".join(log.strip().splitlines()) if rc == 0 else tail(log))
+        m = re.search(r",\s*(\d+)\.", log)
+        if m and int(m[1]) < 580:
+            problems.append(f"NVIDIA driver {m[1]} is too old: Blender 5.3 Cycles needs 580 or newer")
+
+
+PROBE = """
+import gpu
+gpu.init()
+out(backend=gpu.platform.backend_type_get(), renderer=gpu.platform.renderer_get(), version=gpu.platform.version_get())
+"""
+CYCLES = """
+import _cycles
+found, errors = {}, []
+for kind in ("CPU", "CUDA", "OPTIX", "HIP", "ONEAPI"):
+    try:
+        for d in _cycles.available_devices(kind):
+            found[d[1], d[2]] = [d[0], d[1]]
+    except Exception as e:
+        errors.append(f"{kind}: {e}")
+out(devices=list(found.values()), errors=errors)
+"""
+
+
+def blender_checks():
+    print("Blender")
+    default = os.environ.get("BLENDER_GPU_BACKEND", "opengl")
+    with ThreadPoolExecutor() as ex:
+        gl = {b: ex.submit(blender, PROBE, "--gpu-backend", b, "--debug-gpu-backend-no-fallback")
+              for b in ("opengl", "vulkan")}
+        cy = ex.submit(blender, CYCLES)
+    for b, fut in gl.items():
+        r, log = fut.result()
+        soft = bool(r and SOFTWARE.search(r["renderer"]))
+        ok = bool(r) and (EXPECT == "none" or not soft)
+        line(ok, b + (" (default)" if b == default else ""),
+             f"{r['renderer']}  [{r['version']}]" if r else tail(log))
+        if not ok and b == default:
+            problems.append(f"Blender's {b} backend " + ("is using software rendering" if r else "did not start"))
+    r, log = cy.result()
+    devices = r["devices"] if r else []
+    line(bool(devices), "Cycles", ", ".join(f"{t}: {n}" for n, t in devices) or tail(log))
+    for e in r["errors"] if r else []:
+        line(None, "", e)
+    if not devices:
+        problems.append("Cycles could not list its devices")
+    types = {t for _, t in devices}
+    for want in WANT_CYCLES:
+        if want not in types:
+            problems.append(f"Cycles sees no {want} device")
+    return types
+
+
+RENDER = """
+import bpy, time
+engine, path, kind = {engine!r}, {path!r}, {kind!r}
+s = bpy.context.scene
+s.render.engine = engine
+s.render.resolution_x, s.render.resolution_y, s.render.resolution_percentage = 320, 180, 100
+if engine == "CYCLES":
+    s.cycles.samples = 16
+    s.cycles.device = "GPU" if kind else "CPU"
+    if kind:
+        prefs = bpy.context.preferences.addons["cycles"].preferences
+        prefs.compute_device_type = kind
+        prefs.refresh_devices()
+        for d in prefs.devices:
+            d.use = d.type == kind
+        assert any(d.use for d in prefs.devices), "no " + kind + " device to enable"
+else:
+    s.eevee.taa_render_samples = 8
+s.render.filepath = path
+t = time.time()
+bpy.ops.render.render(write_still=True)
+px = bpy.data.images.load(path).pixels[:]
+rgb = [v for i, v in enumerate(px) if i % 4 != 3]
+out(seconds=round(time.time() - t, 1), lo=round(min(rgb), 3), hi=round(max(rgb), 3))
+"""
+
+
+def renders(types):
+    print("Test renders, 320x180 (the first GPU render may take minutes to compile kernels)")
+    jobs = [("EEVEE", "BLENDER_EEVEE", ""), ("Cycles CPU", "CYCLES", "")]
+    jobs += [(f"Cycles {t}", "CYCLES", t) for t in WANT_CYCLES if t in types]
+    with tempfile.TemporaryDirectory() as tmp:
+        for name, engine, kind in jobs:
+            path = os.path.join(tmp, name.replace(" ", "-") + ".png")
+            r, log = blender(RENDER.format(engine=engine, path=path, kind=kind))
+            ok = bool(r and r["hi"] - r["lo"] > 0.05)  # a flat image means nothing was drawn
+            line(ok, name, f"{r['seconds']}s, pixel range {r['lo']}..{r['hi']}" if r else tail(log))
+            if not ok:
+                problems.append(f"{name} render failed")
+
+
+if __name__ == "__main__":
+    if any(a != "--render" for a in sys.argv[1:]):
+        sys.exit(__doc__)
+    sys.stdout.reconfigure(line_buffering=True)
+    t0 = time.time()
+    nodes()
+    drivers()
+    kinds = blender_checks()
+    if "--render" in sys.argv:
+        renders(kinds)
+    print(f"\nExpected GPU: {EXPECT}  ({time.time() - t0:.0f}s)")
+    for p in problems:
+        print(f"  PROBLEM: {p}")
+    print("RESULT: " + ("FAIL" if problems else "OK"))
+    sys.exit(bool(problems))

@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Does Blender's Vulkan viewport draw correctly on this GPU?
+#
+# Opens the interface with OpenGL and again with Vulkan, and compares the 3D viewports.
+# A process that starts and reports "VULKAN" proves nothing: on lavapipe the viewport is
+# full of garbled tiles while every other check passes.
+#
+#   vulkan-check [DIR]      save the screenshots in DIR (default /workspace/vulkan-check)
+#
+# Exit codes: 0 looks right, 1 broken, 2 ran on a software renderer, so says nothing about a GPU.
+# CANDIDATE=opengl compares OpenGL with itself, to measure the noise floor.
+set -euo pipefail
+OUT="${1:-/workspace/vulkan-check}"
+CANDIDATE="${CANDIDATE:-vulkan}"
+LIMIT=0.5 # percent of viewport pixels that may differ; see README.md
+AREA=1520x880+45+95 # the 3D viewport at 1920x1080, without toolbar and sidebar
+LOG="${XDG_RUNTIME_DIR:-/tmp/runtime-$(id -u)}/blender-gui/blender.log"
+export GUI_SIZE=1920x1080
+mkdir -p "$OUT"
+trap 'blender-gui down >/dev/null 2>&1 || true' EXIT
+
+capture() { # backend file
+  blender-gui down >/dev/null
+  BLENDER_GPU_BACKEND="$1" blender-gui up --factory-startup --debug-gpu-backend-no-fallback --python-expr \
+    'import gpu; print("@@", gpu.platform.backend_type_get(), "|", gpu.platform.renderer_get(), flush=True)' >/dev/null
+  blender-gui run xdotool mousemove 800 400
+  sleep 1
+  blender-gui run xdotool key Escape # closes the splash screen
+  sleep 1
+  blender-gui run xdotool mousemove 1700 800 # keep hover highlights out of the viewport
+  sleep 4
+  blender-gui shot "$OUT/$2" >/dev/null
+  sed -n 's/^@@ //p' "$LOG" | tail -1
+}
+
+reference="$(capture opengl opengl.png)"
+echo "reference:  $reference"
+candidate="$(capture "$CANDIDATE" candidate.png)"
+echo "candidate:  $candidate"
+
+# Shrinking first evens out one-pixel differences in antialiased lines.
+for f in opengl candidate; do
+  magick "$OUT/$f.png" -crop "$AREA" +repage -resize 25% "$OUT/$f-viewport.png"
+done
+total="$(magick identify -format '%[fx:w*h]' "$OUT/opengl-viewport.png")"
+differ="$(compare -metric AE -fuzz 5% "$OUT/opengl-viewport.png" "$OUT/candidate-viewport.png" "$OUT/difference.png" 2>&1 || true)"
+percent="$(awk -v d="${differ%% *}" -v t="$total" 'BEGIN { printf "%.2f", 100 * d / t }')"
+echo "difference: $percent% of the viewport (limit $LIMIT%)"
+echo "images:     $OUT"
+
+verdict=0
+if awk -v p="$percent" -v l="$LIMIT" 'BEGIN { exit !(p > l) }'; then verdict=1; fi
+if [[ "$candidate" =~ (llvmpipe|softpipe|lavapipe|swrast) ]]; then
+  echo "RESULT: SOFTWARE RENDERER (viewport $([ $verdict = 0 ] && echo matches || echo differs)). Not a test of a GPU."
+  exit 2
+fi
+if [ $verdict = 0 ]; then echo "RESULT: OK"; else echo "RESULT: FAIL. Compare opengl.png and candidate.png by eye."; fi
+exit $verdict

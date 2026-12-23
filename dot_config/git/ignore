@@ -1,0 +1,4 @@
+# Per-project scratch/work area (see ~/.claude/CLAUDE.md)
+.local/
+
+**/.claude/settings.local.json

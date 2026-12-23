@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Default command of the claude-* images: sign in if needed, then serve Remote Control.
+# The first run needs an interactive terminal (docker compose run) for the sign-in and
+# for Claude Code's own two questions: trust /workspace, and enable Remote Control.
+set -euo pipefail
+cd /workspace
+
+if ! claude auth status >/dev/null 2>&1; then
+  echo "Not signed in. Open the URL below in any browser, then paste the code it shows."
+  claude auth login
+fi
+
+args=(--spawn "${CLAUDE_SPAWN:-same-dir}")
+if [ -n "${CLAUDE_PERMISSION_MODE:-}" ]; then
+  args+=(--permission-mode "$CLAUDE_PERMISSION_MODE")
+fi
+exec claude remote-control "${args[@]}"

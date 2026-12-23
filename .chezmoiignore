@@ -1,0 +1,4 @@
+# Not dotfiles: chezmoi must not copy these into $HOME.
+cloud
+sandbox
+tests

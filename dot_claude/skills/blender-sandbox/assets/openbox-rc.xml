@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- No decorations, windows maximized: window coordinates then equal screen coordinates. -->
+<openbox_config xmlns="http://openbox.org/3.4/rc">
+  <focus><focusNew>yes</focusNew><followMouse>no</followMouse></focus>
+  <placement><policy>Smart</policy></placement>
+  <desktops><number>1</number></desktops>
+  <margins><top>0</top><bottom>0</bottom><left>0</left><right>0</right></margins>
+  <applications>
+    <application class="*"><decor>no</decor><maximized>true</maximized><focus>yes</focus></application>
+  </applications>
+</openbox_config>
