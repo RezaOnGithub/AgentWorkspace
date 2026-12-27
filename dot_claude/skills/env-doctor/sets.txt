@@ -245,6 +245,14 @@ so:libnspr4.so            libnspr4             nspr
 so:libnss3.so             libnss3              nss
 so:libxkbcommon.so.0      libxkbcommon0        libxkbcommon
 
+# Doom source ports and a DOS PC. mtools puts files into disk images for emulators.
+[retro]
+dosbox-x                  dosbox-x             -    not checked in Fedora: https://dosbox-x.com
+file:/usr/games/chocolate-doom|/usr/bin/chocolate-doom chocolate-doom chocolate-doom
+file:/usr/games/dsda-doom|/usr/bin/dsda-doom dsda-doom dsda-doom
+file:/usr/share/games/doom/freedoom1.wad|/usr/share/doom/freedoom1.wad freedoom - not checked in Fedora: https://freedoom.github.io
+mcopy                     mtools               mtools
+
 # Not for the images or the cloud: these need the host.
 [containers]
 podman|docker             podman               podman
