@@ -13,9 +13,10 @@ if len(sys.argv) < 4 or len(sys.argv) % 2:
     sys.exit(__doc__)
 secs, xy = float(sys.argv[1]), [int(v) for v in sys.argv[2:]]
 X, T = C.CDLL("libX11.so.6"), C.CDLL("libXtst.so.6")
+# like env.sh: never the DISPLAY of a real desktop
 X.XOpenDisplay.restype = C.c_void_p
 X.XDefaultRootWindow.restype = C.c_ulong
-dpy = X.XOpenDisplay((os.environ.get("HG_DISPLAY") or os.environ.get("DISPLAY") or ":99").encode())
+dpy = X.XOpenDisplay((os.environ.get("HG_DISPLAY") or ":99").encode())
 if not dpy:
     sys.exit("cannot open the display")
 dpy = C.c_void_p(dpy)

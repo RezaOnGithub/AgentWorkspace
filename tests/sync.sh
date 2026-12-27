@@ -26,7 +26,8 @@ playwright() { grep -ohE 'playwright[@=]+[0-9.]+[0-9]' "$@" | grep -oE '[0-9.]+$
 same "chezmoi" "$(arg CHEZMOI_VERSION)" "$(sed -n 's/^CM=\([^ ]*\) .*/\1/p' cloud/setup.sh)"
 same "chezmoi checksum" "$(arg CHEZMOI_SHA256)" "$(sed -n 's/.*CM_SHA=\([^ ]*\) .*/\1/p' cloud/setup.sh)"
 same "Playwright" "$(arg PLAYWRIGHT_VERSION)" "$(playwright $doctor/sets.txt sandbox/tests/toolchain.sh)" \
-  "$(playwright dot_claude/skills/playwright-screenshot/SKILL.md dot_claude/skills/playwright-screenshot/scripts/screenshot.py)"
+  "$(playwright dot_claude/skills/playwright-screenshot/SKILL.md dot_claude/skills/playwright-screenshot/scripts/screenshot.py \
+    dot_claude/skills/headless-gui/recording.md dot_claude/skills/headless-gui/scripts/executable_record-scroll.py)"
 check "cloud/setup.sh within 100 lines of 200 columns" \
   awk 'length > 200 {bad = 1} END {exit bad || NR > 100}' cloud/setup.sh
 
