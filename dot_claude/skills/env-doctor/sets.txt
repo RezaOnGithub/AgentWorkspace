@@ -169,8 +169,10 @@ tex:utmr8a.pfb            texlive-fonts-recommended texlive-collection-fontsreco
 # A virtual display for native programs: the headless-gui and blender-sandbox skills.
 [gui]
 Xvfb                      xvfb                 xorg-x11-server-Xvfb
+ffmpeg                    ffmpeg               ffmpeg-free
 magick|convert            imagemagick          ImageMagick
 openbox                   openbox              openbox
+so:libXtst.so.6           libxtst6             libXtst
 so:libxcb-cursor.so.0     libxcb-cursor0       xcb-util-cursor
 wmctrl                    wmctrl               wmctrl
 xauth                     xauth                xorg-x11-xauth
