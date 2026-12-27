@@ -1,6 +1,6 @@
 ---
 name: headless-gui
-description: See, click and type into native desktop GUI apps (Qt/GTK/Electron) on a Linux machine without a screen (server, container, cloud session) — a computer-use replacement built on Xvfb + openbox + xdotool + wmctrl + screenshots; needs no real desktop and no root. Use to screenshot a native app, verify how a GUI renders, drive a dialog/menu, or install and run a desktop app here (e.g. Anki + AnkiConnect). Not for web pages (use playwright-screenshot). Ends with per-application pages.
+description: See, click and type into native desktop GUI apps (Qt/GTK/Electron) on a Linux machine without a screen (server, container, cloud session) — a computer-use replacement built on Xvfb + openbox + xdotool + wmctrl + screenshots; needs no real desktop and no root. Use to screenshot a native app, verify how a GUI renders, drive a dialog/menu, make a screen recording (video) of a window or of a scrolling web page, or install and run a desktop app here (e.g. Anki + AnkiConnect). Not for screenshots of web pages (use playwright-screenshot). Ends with per-application pages.
 ---
 
 # headless-gui — computer use without a screen
@@ -55,6 +55,11 @@ other interface. Each application page says which interface that app has.
 | `shot.sh OUT.png [TITLE]` | full-screen or single-window PNG; prints the absolute path |
 | `wait-window.sh TITLE [secs]` | block until a visible window matches; prints its id |
 | `click.sh TITLE X Y [btn]` | click in window-relative pixels |
+| `record.sh OUT.nut TITLE\|root SECS [fps] [mouse]` | lossless video of a window or the screen |
+| `encode.sh IN.nut OUT.mp4 [--444]` | H.264 for sharing, colours tagged; prints the quality |
+| `video-check.py FILE [--sheet PNG] [--strip WxH+X+Y]` | gaps, stalls, evenness of motion, contact sheet |
+| `move-pointer.py SECS X Y [X Y ...]` | smooth, real pointer motion through screen points |
+| `record-scroll.py URL OUT.nut` | browser window while its page scrolls, 60 fps without a GPU |
 | `example.sh [outdir]` | end-to-end demo with `xmessage` (start, wait, shot, click, check exit code 10), ~3 s |
 
 Run `scripts/example.sh` once to see the loop work; it writes `$HG_HOME/example/before.png` (a tiny ~190x70 image).
@@ -70,11 +75,14 @@ $D/click.sh demo 22 49
 wait $APP; echo $?                       # 10 => Yes was clicked
 ```
 
+**Recording video:** read [recording.md](recording.md) first. It has the two recipes, the rules and what went wrong before.
+
 ## 4. Gotchas (each cost time once)
 - **`xdotool getwindowgeometry` is wrong under a window manager** (Y off by the ~22px title bar). Use
   `xwininfo -id ID` "Absolute upper-left" — `click.sh` does. `wmctrl -lG` reports the client area correctly.
 - **`xdotool search` returns stale/child ids and `xdotool key --window ID` (synthetic events) fails with `BadWindow`
   on Qt.** Find windows with `wmctrl -l`, focus with `wmctrl -i -a ID`, then plain `xdotool key`.
+- **`xdotool mousemove` makes no XInput2 raw motion event**, so some programs ignore it. Use `move-pointer.py`.
 - **Blank or partial first screenshot.** Web-based UIs (Qt WebEngine, Electron) paint a few seconds after the window
   exists or an API port opens. Wait 3 s+ and shoot again.
 - **Never `timeout N app` / `kill -9` an app that keeps state**: stale journals make it report corruption. SIGTERM and
