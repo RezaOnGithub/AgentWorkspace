@@ -5,7 +5,7 @@
 # The result is snapshotted if done in ~5 min and kept ~2 days, so leave no processes or download caches.
 # Any edit here rebuilds the snapshot. To pull new dotfiles now, bump this number: 3
 # Problems print WARNING and go to $LOG; only an existing ~/.claude/settings.json blocks session start.
-SETS="base gui blender web" # see env-doctor --sets. "tex" is 765 MB: watch the time in the last lines
+SETS="base gui blender web retro" # see env-doctor --sets. "tex" is 765 MB: watch the time in the last lines
 PIN=""  # Blender, e.g. 5.3.1; empty = newest at snapshot time. Set it here: env vars aren't visible yet.
 DOTS="RezaOnGithub/AgentWorkspace" # this repository on GitHub (public)
 CM=2.75.0 CM_SHA=939c4014ba174d7cc8af9080d6f140746454775605fab551badf2877fc09e98a # chezmoi-linux-amd64
